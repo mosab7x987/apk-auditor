@@ -1,3 +1,5 @@
+![cover](assets/cover.webp)
+
 ![APK Auditor](assets/banner.svg)
 
 # 📱 APK Auditor
