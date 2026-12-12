@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Authorized Android APK security auditor"
 requires-python = ">=3.10"
 license = {text = "MIT"}
-authors = [{name = "Mosab Ammar Al Ahmed"}]
+authors = [{name = "Mosab Al Ahmed (مصعب الأحمد)"}]
 
 [project.scripts]
 apk-auditor = "apkauditor.cli:main"
