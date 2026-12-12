@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apk-auditor"
+version = "1.0.0"
+description = "Authorized Android APK security auditor"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "Mosab Ammar Al Ahmed"}]
+
+[project.scripts]
+apk-auditor = "apkauditor.cli:main"
+
+[tool.setuptools]
+packages = ["apkauditor"]
