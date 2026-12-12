@@ -26,6 +26,6 @@ table{width:100%%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px s
 <body><h1>📱 APK Auditor Report</h1><div class="card"><div class="score">%d/100 · %s</div>
 <p>%s v%s · minSdk %s · targetSdk %s · %d permissions · %d components · %d URLs</p>%s</div>
 <div class="card"><table><tr><th>Severity</th><th>Finding</th><th>Detail</th><th>Fix</th></tr>%s</table></div>
-<p>Authorized auditing only — APK Auditor by Mosab Ammar Al Ahmed</p></body></html>'''%(
+<p>Authorized auditing only — APK Auditor by Mosab Al Ahmed (مصعب الأحمد)</p></body></html>'''%(
         score,grade,html.escape(str(manifest['package'])),manifest['version_name'],manifest['min_sdk'],
         manifest['target_sdk'],len(manifest['permissions']),len(manifest['components']),len(urls),bars,rows)
