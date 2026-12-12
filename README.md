@@ -76,7 +76,7 @@ any real secret you discover.
 
 ## Author
 
-**Mosab Al Ahmed (مصعب الأحمد)** — independent security researcher working on Android
+**مصعب (Erdam7X) HEX** — independent security researcher working on Android
 security, CSRF, and prompt injection; active on HackerOne, Gray Swan, and Genbounty.
 
 ## License
