@@ -1,0 +1,25 @@
+APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
+Permissions: 7  Components: 3  URLs: 2
+Score 0/100  Grade F  Findings 22
+[CRITICAL] Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
+[CRITICAL] Debuggable build — android:debuggable=true in release
+[CRITICAL] AWS access key — AKIAFA****(len=20) in classes.dex
+[CRITICAL] Stripe live key — sk_liv****(len=24) in classes.dex
+[HIGH    ] Dangerous permission: READ_SMS — Read SMS (OTP theft)
+[HIGH    ] Dangerous permission: ACCESS_FINE_LOCATION — Precise location
+[HIGH    ] Dangerous permission: RECORD_AUDIO — Microphone
+[HIGH    ] Dangerous permission: READ_CONTACTS — Read contacts
+[HIGH    ] Cleartext traffic allowed — usesCleartextTraffic=true permits HTTP
+[HIGH    ] Exported provider without permission — .DataProvider
+[HIGH    ] Exported service without permission — .SyncService
+[HIGH    ] Hardcoded password — passwo****(len=22) in classes.dex
+[HIGH    ] Hardcoded API key — api_ke****(len=27) in classes.dex
+[HIGH    ] ECB mode — ECB mode in classes.dex
+[MEDIUM  ] Dangerous permission: CAMERA — Camera
+[MEDIUM  ] Backup allowed — android:allowBackup=true exposes app data via adb backup
+[MEDIUM  ] Very old minSdk — minSdkVersion=21 lacks runtime permissions/modern TLS
+[MEDIUM  ] Exported activity without permission — .MainActivity
+[MEDIUM  ] MD5 digest — MD5 digest in classes.dex
+[MEDIUM  ] WebView JS interface — WebView JS interface in classes.dex
+[LOW     ] No network security config — No networkSecurityConfig (no pinning/custom trust)
+[LOW     ] Outdated targetSdk — targetSdkVersion=30 misses recent platform protections
