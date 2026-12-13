@@ -25,7 +25,11 @@ with concrete fixes.
   JWT, private keys, webhooks, DB URIs, hardcoded passwords/API keys (always redacted)
 - **Crypto misuse** — ECB, DES, MD5/SHA-1, hardcoded IV/key, trust-all certs, hostname bypass
 - **WebView risks** — JavaScript interfaces and JS-enabled detection
-- **Endpoint extraction** — URLs found in code and assets
+- **Endpoint extraction** — URLs found in code and assets, with basic-auth passwords,
+  secret query parameters (token/key/password/…), and webhook path secrets redacted
+  before they reach any report
+- **Zip-bomb guard** — per-entry (60 MB) and total (256 MB) decompressed-size caps
+  checked before scanning any APK entry
 - **Scored reports** — terminal, JSON, and dark HTML with severity bars; score 0–100, grade A–F
 - **Offline demo** — builds a synthetic vulnerable APK and audits it, no network needed
 

@@ -4,16 +4,36 @@ from .dex import scan_bytes
 from .checks import audit
 from . import report
 
+# Zip-bomb guards: decompressed-size caps checked from ZipInfo.file_size
+# before reading, and enforced again while reading in case headers lie.
+MAX_ENTRY_SIZE=60_000_000
+MAX_TOTAL_SIZE=256_000_000
+
+def _read_capped(z,info,limit):
+    """Read one zip entry, returning None if it exceeds limit bytes."""
+    if info.file_size>limit: return None
+    with z.open(info) as fh:
+        data=fh.read(limit+1)
+    return data if len(data)<=limit else None
+
 def audit_apk(path):
-    findings=[]; urls=[]
+    findings=[]; urls=[]; total=0
     with zipfile.ZipFile(path) as z:
-        names=z.namelist()
-        manifest=parse_manifest(z.read('AndroidManifest.xml'))
-        for n in names:
+        infos=z.infolist()
+        manifest_info=next((i for i in infos if i.filename=='AndroidManifest.xml'),None)
+        if manifest_info is None: raise ValueError('APK has no AndroidManifest.xml')
+        manifest_data=_read_capped(z,manifest_info,MAX_ENTRY_SIZE)
+        if manifest_data is None: raise ValueError('AndroidManifest.xml exceeds %d-byte size limit'%MAX_ENTRY_SIZE)
+        total+=len(manifest_data)
+        manifest=parse_manifest(manifest_data)
+        for info in infos:
+            n=info.filename
             if (n.startswith('classes') and n.endswith('.dex')) or n=='resources.arsc' or n.startswith('assets/'):
-                try: data=z.read(n)
+                if info.file_size>MAX_ENTRY_SIZE or total+info.file_size>MAX_TOTAL_SIZE: continue
+                try: data=_read_capped(z,info,min(MAX_ENTRY_SIZE,MAX_TOTAL_SIZE-total))
                 except Exception: continue
-                if len(data)>60_000_000: continue
+                if data is None: continue
+                total+=len(data)
                 f,u=scan_bytes(data,n); findings+=f; urls+=u
     urls=sorted(set(urls))
     all_f,score,grade=audit(manifest,findings,urls)

@@ -1,6 +1,6 @@
 """DEX/resource string scanning: secrets, endpoints, crypto misuse."""
-import math,re
-from collections import Counter
+import re
+from urllib.parse import urlsplit,urlunsplit
 
 PATTERNS=[
  ('AWS access key','critical',r'AKIA[0-9A-Z]{16}'),
@@ -48,10 +48,45 @@ def redact(s):
     s=str(s)
     return s[:6]+'****(len=%d)'%len(s) if len(s)>6 else '****'
 
-def _entropy(s):
-    if not s: return 0
-    c=Counter(s); n=len(s)
-    return -sum((v/n)*math.log2(v/n) for v in c.values())
+_SENSITIVE={'token','key','password','passwd','pwd','secret','auth','credential',
+            'credentials','session','signature','sig','apikey','authorization'}
+def _sensitive_param(name):
+    parts=[p for p in re.split(r'[^a-z0-9]+',name.lower()) if p]
+    joined=''.join(parts)
+    return (any(p in _SENSITIVE for p in parts)
+            or any(s in joined for s in ('token','password','passwd','secret','credential','apikey')))
+
+def redact_url(url):
+    """Mask credentials/secrets in a URL before it is stored in a report.
+
+    Hides the basic-auth password, values of sensitive query/fragment
+    parameters (token/key/password/secret/auth/...), and secret webhook
+    path segments (Slack/Discord/generic .../webhooks/<secret>).
+    """
+    try: p=urlsplit(str(url))
+    except ValueError: return str(url)
+    netloc=p.netloc
+    if '@' in netloc:
+        userinfo,host=netloc.rsplit('@',1)
+        if ':' in userinfo: userinfo=userinfo.split(':',1)[0]+':****'
+        netloc=userinfo+'@'+host
+    segs=p.path.split('/')
+    for i,seg in enumerate(segs):
+        low=seg.lower()
+        if low in ('webhook','webhooks') or (low=='services' and p.hostname=='hooks.slack.com'):
+            segs=segs[:i+1]+['****' if s else s for s in segs[i+1:]]
+            break
+    def mask_qs(qs):
+        out=[]
+        for pair in qs.split('&'):
+            if '=' in pair:
+                k=pair.split('=',1)[0]
+                if _sensitive_param(k): pair=k+'=****'
+            out.append(pair)
+        return '&'.join(out)
+    query=mask_qs(p.query) if p.query else p.query
+    fragment=mask_qs(p.fragment) if '=' in p.fragment else p.fragment
+    return urlunsplit((p.scheme,netloc,'/'.join(segs),query,fragment))
 
 def scan_bytes(data,source):
     text=data.decode('latin-1','ignore')
@@ -59,7 +94,6 @@ def scan_bytes(data,source):
     for name,sev,pat in PATTERNS:
         for m in re.finditer(pat,text):
             val=m.group(0)
-            if 'FAKE' in val or 'EXAMPLE' in val.upper() and name!='AWS access key': pass
             key=(name,redact(val))
             if key in seen: continue
             seen.add(key)
@@ -67,6 +101,6 @@ def scan_bytes(data,source):
     for name,sev,pat in CRYPTO:
         if re.search(pat,text):
             findings.append({'type':'crypto','name':name,'severity':sev,'source':source,'evidence':name})
-    urls=sorted(set(URL_RE.findall(text)))
+    urls=sorted(set(redact_url(u) for u in URL_RE.findall(text)))
     urls=[u for u in urls if 'schemas.android.com' not in u and 'www.w3.org' not in u][:200]
     return findings,urls
