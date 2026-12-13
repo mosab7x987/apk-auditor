@@ -17,3 +17,7 @@ apk-auditor = "apkauditor.cli:main"
 
 [tool.setuptools]
 packages = ["apkauditor"]
+
+[project.urls]
+Homepage = "https://github.com/mosab7x987/apk-auditor"
+Repository = "https://github.com/mosab7x987/apk-auditor"
