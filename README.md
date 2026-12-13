@@ -37,9 +37,33 @@ with concrete fixes.
   a *heuristic* fixed key/IV scan of DEX strings: labelled key/IV literals of
   plausible length (hex/base64/ASCII) and a small list of known constant
   strings, always redacted (see Limits)
+- **Signing inventory** — META-INF v1 files (.MF/.SF/.RSA/.DSA/.EC) with a
+  SHA-256 fingerprint of each certificate-block file, APK Signing Block
+  (v2/v3/v3.1) presence and pair IDs read from before the central directory,
+  warnings for unsigned/incomplete/v1-only signing, and a heuristic
+  "possible Android debug certificate" flag (the `CN=Android Debug` subject
+  string inside the block). Presence/fingerprint only — X.509 contents and
+  signatures are **not** parsed or verified (see Limits)
+- **SDK / tracker fingerprinting** — 24 known SDKs (Firebase, Facebook,
+  AppsFlyer, Adjust, OneSignal, AdMob, Sentry, Stripe…) matched by package
+  prefix in DEX strings (dotted and `Lcom/...;` forms) and manifest
+  component/permission names, as informational findings by SDK category.
+  Presence only: it does not prove the SDK runs or collects anything
+- **Native libraries** — `.so` inventory with ABIs, a note when only 32-bit
+  ABIs ship, known packer/protection library *filenames* (e.g. PairIP), and
+  a carefully-worded note when none is observed (absence of a filename does
+  not prove absence of protection). Library contents are not scanned.
+  Frida/Xposed/Magisk/root-check marker strings are reported as info —
+  they appear in detection code as often as in bundled tooling
+- **CI gate** — `--fail-on <severity>` exits non-zero when any finding is at
+  that severity or higher (`critical>high>medium>low>info`)
+- **SARIF export** — `--sarif report.sarif` writes SARIF 2.1.0 (rules +
+  results, severity mapped to level and GitHub `security-severity`) for
+  code-scanning ingestion; messages reuse the redacted finding text
 - **Categorised findings** — every finding has a category (permission, manifest,
-  component, deep-link, network, secret, crypto, webview) and its own fix;
-  reports sort by severity and print remediation guidance per category
+  component, deep-link, network, secret, crypto, webview, signing, sdk,
+  native, hardening) and its own fix; reports sort by severity and print
+  remediation guidance per category
 - **WebView risks** — JavaScript interfaces and JS-enabled detection
 - **Endpoint extraction** — URLs found in code and assets, with basic-auth passwords,
   secret query parameters (token/key/password/…), and webhook path secrets redacted
@@ -57,16 +81,24 @@ git clone https://github.com/mosab7x987/apk-auditor
 cd apk-auditor
 python3 -m apkauditor demo
 python3 -m apkauditor scan app.apk --html report.html --json report.json
+python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high  # CI gate
 ```
+
+`--fail-on` exits `1` if any finding is at the given severity or higher,
+`0` otherwise — suitable as a CI step. `--sarif` can be combined with
+`--json`/`--html`.
 
 ## Sample output
 
 ```text
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
 Permissions: 7  Components: 4  URLs: 2
-Score 0/100  Grade F  Findings 30
-By severity: critical 4  high 12  medium 10  low 3  info 1
-By category: component 4  crypto 4  deep-link 2  manifest 4  network 5  permission 6  secret 4  webview 1
+Score 0/100  Grade F  Findings 38
+By severity: critical 4  high 13  medium 10  low 4  info 7
+By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 6  sdk 2  secret 4  signing 3  webview 1
+Signing: v1  sha256:7fdbd238598a80ff…
+Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
+SDKs detected (presence only): AppsFlyer, Firebase
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
            fix: Set debuggable=false for release builds.
 [CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
@@ -88,6 +120,9 @@ By category: component 4  crypto 4  deep-link 2  manifest 4  network 5  permissi
 | Secrets | cloud keys, tokens, JWT, private keys, DB URIs, hardcoded passwords |
 | Crypto | ECB/DES, MD5/SHA-1, fixed key/IV heuristic, trust-all TLS |
 | WebView | addJavascriptInterface, JavaScript enabled |
+| Signing | unsigned, incomplete v1, v1-only, possible debug certificate, fingerprint |
+| SDKs | Firebase/Facebook/AppsFlyer/Adjust/OneSignal/AdMob/… presence by package prefix |
+| Native | .so ABIs, 32-bit-only, known protection filenames, Frida/Xposed markers |
 
 ## Limits (honest ones)
 
@@ -107,6 +142,17 @@ By category: component 4  crypto 4  deep-link 2  manifest 4  network 5  permissi
 - **`autoVerify`** is read from the manifest only; `assetlinks.json` is never
   fetched (the tool is offline), so a declared verified link may still fail
   verification on a device.
+- **Signing is inventoried, not verified.** The SHA-256 is over the whole
+  v1 certificate-block file (stable for comparing builds, not the X.509
+  certificate fingerprint `keytool` prints). Certificates are not parsed,
+  expiry/issuer/key size are not reported, and no signature — v1 or
+  v2/v3 — is cryptographically verified. The debug-certificate flag is a
+  subject-string heuristic. An APK signed only with v2/v3 (no META-INF)
+  is reported as such, with block size and pair IDs only.
+- **SDK/native findings are presence-only.** A package prefix or `.so`
+  filename shows something is packaged, not that it executes, is
+  configured, or collects data; renamed/shaded SDKs and renamed native
+  libraries evade the lists, and native code itself is not scanned.
 - Scores are a triage heuristic (fixed weights per severity), not a risk rating.
 
 ## Ethics — authorized use only
@@ -117,7 +163,8 @@ any real secret you discover.
 
 ## Roadmap
 
-- [ ] Signing certificate analysis (v1/v2/v3, debug cert detection)
+- [x] Signing inventory (v1 files + fingerprint, v2/v3 block presence, debug-cert heuristic)
+- [ ] Full X.509 certificate parsing and signature verification
 - [ ] Native library (.so) string scanning
 - [x] Intent-filter deep-link analysis
 - [ ] Obfuscation / packer detection

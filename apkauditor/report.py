@@ -5,7 +5,8 @@ category and name. Each finding carries its own fix, and every report
 also prints the per-category remediation guidance for the categories
 present, so a reader can act category by category.
 """
-import html,json
+import html,json,re
+from . import __version__
 from .checks import ORDER,REMEDIATION
 from .dex import redact_url
 
@@ -32,6 +33,19 @@ def terminal(manifest,findings,score,grade,urls):
            'Score %d/100  Grade %s  Findings %d'%(score,grade,len(findings)),
            'By severity: '+'  '.join('%s %d'%(s,summary['by_severity'][s]) for s in ORDER if summary['by_severity'][s]),
            'By category: '+'  '.join('%s %d'%(c,n) for c,n in sorted(summary['by_category'].items()))]
+    signing=manifest.get('signing')
+    if signing is not None:
+        certs=(signing.get('v1') or {}).get('cert_blocks') or []
+        fp=' '.join('sha256:%s…'%c['sha256'][:16] for c in certs if c.get('sha256'))
+        lines.append('Signing: %s%s'%(', '.join(signing.get('schemes') or ['none detected']),
+                                       '  '+fp if fp else ''))
+    native=manifest.get('native_libraries')
+    if native is not None:
+        lines.append('Native libraries: %d (ABIs: %s)'%(
+            len(native.get('libraries') or []),
+            ', '.join(native.get('abis') or ['none'])))
+    if manifest.get('sdks'):
+        lines.append('SDKs detected (presence only): '+', '.join(manifest['sdks']))
     for x in findings:
         lines.append('[%-8s] (%s) %s — %s'%(x['severity'].upper(),
                      x.get('category') or x.get('type') or '',x['name'],x['detail']))
@@ -68,9 +82,73 @@ table{width:100%%;border-collapse:collapse}td,th{padding:9px;border-bottom:1px s
 .bar{display:flex;gap:10px;align-items:center;margin:6px 0}.track{flex:1;background:#1f2937;height:14px;border-radius:7px}
 .fill{height:14px;border-radius:7px;background:#5eead4}.fill.critical{background:#ef4444}.fill.high{background:#f97316}.fill.medium{background:#eab308}</style></head>
 <body><h1>📱 APK Auditor Report</h1><div class="card"><div class="score">%d/100 · %s</div>
-<p>%s v%s · minSdk %s · targetSdk %s · %d permissions · %d components · %d URLs</p>%s</div>
+<p>%s v%s · minSdk %s · targetSdk %s · %d permissions · %d components · %d URLs</p><p>%s</p>%s</div>
 <div class="card"><table><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Detail</th><th>Fix</th></tr>%s</table></div>
 <div class="card"><h2>Remediation by category</h2><table><tr><th>Category</th><th>Findings</th><th>Guidance</th></tr>%s</table></div>
 <p>Authorized auditing only — APK Auditor by Musab (Erdem Seven X Hex)</p></body></html>'''%(
         score,_e(grade),_e(manifest['package']),_e(manifest['version_name']),_e(manifest['min_sdk']),
-        _e(manifest['target_sdk']),len(manifest['permissions']),len(manifest['components']),len(urls),bars,rows,remediation)
+        _e(manifest['target_sdk']),len(manifest['permissions']),len(manifest['components']),len(urls),
+        _e(_inventory_line(manifest)),bars,rows,remediation)
+
+
+def _inventory_line(manifest):
+    parts=[]
+    signing=manifest.get('signing')
+    if signing is not None:
+        parts.append('Signing: '+(', '.join(signing.get('schemes') or ['none detected'])))
+    native=manifest.get('native_libraries')
+    if native is not None:
+        parts.append('Native libraries: %d (ABIs: %s)'%(
+            len(native.get('libraries') or []),', '.join(native.get('abis') or ['none'])))
+    if manifest.get('sdks'):
+        parts.append('SDKs (presence only): '+', '.join(manifest['sdks']))
+    return ' · '.join(parts)
+
+# --- SARIF 2.1.0 export ---------------------------------------------------
+_SARIF_LEVEL={'critical':'error','high':'error','medium':'warning',
+              'low':'note','info':'note'}
+# GitHub code-scanning "security-severity" scale (0-10), as strings.
+_SARIF_SEVERITY={'critical':'9.5','high':'7.5','medium':'5.0','low':'2.0','info':'0.0'}
+
+def _rule_id(finding):
+    slug=re.sub(r'[^a-z0-9]+','-',finding['name'].lower()).strip('-')
+    return '%s/%s'%(finding.get('category') or finding.get('type') or 'finding',slug)
+
+def to_sarif(manifest,findings,score,grade,urls,artifact='app.apk'):
+    """SARIF 2.1.0 log for code-scanning ingestion (e.g. GitHub).
+
+    One rule per distinct finding name, one result per finding. Messages
+    reuse the already-redacted finding detail/fix, so no secret material
+    is introduced here. Locations point at the APK-internal entry the
+    finding came from (manifest, DEX, META-INF, ...), not a source file.
+    """
+    findings=_sorted(findings)
+    rules={}; results=[]
+    for x in findings:
+        rid=_rule_id(x); cat=x.get('category') or x.get('type') or 'manifest'
+        if rid not in rules:
+            rules[rid]={'id':rid,
+                'name':re.sub(r'[^A-Za-z0-9]','',x['name'].title()),
+                'shortDescription':{'text':x['name']},
+                'fullDescription':{'text':'%s (%s, severity %s)'%(x['name'],cat,x['severity'])},
+                'help':{'text':x['fix']},
+                'properties':{'category':cat,'severity':x['severity'],
+                    'security-severity':_SARIF_SEVERITY.get(x['severity'],'0.0'),
+                    'tags':['security',cat]}}
+        results.append({'ruleId':rid,
+            'level':_SARIF_LEVEL.get(x['severity'],'note'),
+            'message':{'text':'%s — %s Fix: %s'%(x['name'],x['detail'],x['fix'])},
+            'locations':[{'physicalLocation':{'artifactLocation':
+                {'uri':x.get('source') or artifact}}}],
+            'properties':{'severity':x['severity'],'category':cat}})
+    return json.dumps({
+        '$schema':'https://json.schemastore.org/sarif-2.1.0.json',
+        'version':'2.1.0',
+        'runs':[{'tool':{'driver':{'name':'APK Auditor','version':__version__,
+                    'informationUri':'https://github.com/mosab7x987/apk-auditor',
+                    'rules':[rules[k] for k in sorted(rules)]}},
+                 'results':results,
+                 'properties':{'package':manifest.get('package'),
+                               'score':score,'grade':grade,
+                               'artifact':artifact}}]},
+        indent=2)

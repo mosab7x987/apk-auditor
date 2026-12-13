@@ -266,3 +266,154 @@ def test_demo_covers_new_checks():
             'User-installed CAs trusted','Hardcoded key material (heuristic)',
             'Hardcoded IV material (heuristic)'}<=_names(f)
     assert m['nsc'] is not None and len(m['deep_links'])==2
+
+# --- v1.3.0: signing, SDK/native fingerprint, --fail-on, SARIF ---
+import hashlib,io,json as _json2,struct,zipfile as _zip
+from apkauditor.signing import inspect_v1,inspect_signing_block,summarise
+from apkauditor.fingerprint import fingerprint_sdks,inventory_native,SDKS
+from apkauditor.cli import main as cli_main
+import apkauditor
+
+def _clean_manifest():
+    return build_axml([('manifest',{'package':'com.x.y','versionName':'1'},[
+        ('uses-sdk',{'minSdkVersion':24,'targetSdkVersion':34}),
+        ('application',{'allowBackup':False,'usesCleartextTraffic':False})])])
+
+def _write_apk(path,extra=None,dex=b'clean strings'):
+    with _zip.ZipFile(path,'w') as z:
+        z.writestr('AndroidManifest.xml',_clean_manifest())
+        z.writestr('classes.dex',dex)
+        for name,data in (extra or {}).items(): z.writestr(name,data)
+    return path
+
+def _insert_signing_block(path,pair_ids):
+    """Insert a synthetic APK Signing Block before the central directory."""
+    data=open(path,'rb').read()
+    eocd=data.rfind(b'PK\x05\x06')
+    cd_offset=struct.unpack_from('<I',data,eocd+16)[0]
+    pairs=b''
+    for pid in pair_ids:
+        value=b'\x00'*16
+        pairs+=struct.pack('<QI',4+len(value),pid)+value
+    size=len(pairs)+24  # pairs + trailing size(8) + magic(16); excludes leading size
+    block=struct.pack('<Q',size)+pairs+struct.pack('<Q',size)+b'APK Sig Block 42'
+    out=data[:cd_offset]+block+data[cd_offset:]
+    eocd2=out.rfind(b'PK\x05\x06')
+    out=out[:eocd2+16]+struct.pack('<I',cd_offset+len(block))+out[eocd2+20:]
+    open(path,'wb').write(out)
+    return path
+
+def test_signing_v1_inventory_and_fingerprint():
+    cert=b'\x30\x82fake CN=Android Debug O=Android'
+    v1=inspect_v1([('META-INF/MANIFEST.MF',b'Manifest-Version: 1.0'),
+                   ('META-INF/CERT.SF',b'Signature-Version: 1.0'),
+                   ('META-INF/CERT.RSA',cert),
+                   ('META-INF/services/x',b'ignored')])
+    assert v1['manifest_files']==['META-INF/MANIFEST.MF']
+    assert v1['cert_blocks'][0]['sha256']==hashlib.sha256(cert).hexdigest()
+    assert v1['cert_blocks'][0]['debug_marker'] is True
+    # oversized/unread cert block: presence kept, no fingerprint claimed
+    v1b=inspect_v1([('META-INF/CERT.EC',None)])
+    assert v1b['cert_blocks'][0]['sha256'] is None
+    assert summarise(v1,{'present':False,'schemes':[]})['schemes']==['v1']
+
+def test_unsigned_and_incomplete_v1_findings():
+    _write_apk('/tmp/test-unsigned.apk')
+    m,f,_,_,_=audit_apk('/tmp/test-unsigned.apk')
+    assert 'No signing signature found' in _names(f)
+    assert m['signing']['schemes']==[]
+    _write_apk('/tmp/test-incomplete.apk',{'META-INF/CERT.RSA':b'fake-cert'})
+    m2,f2,_,_,_=audit_apk('/tmp/test-incomplete.apk')
+    assert 'Incomplete v1 signature files' in _names(f2)
+    assert 'v1-only signing' in _names(f2)
+    assert 'Possible Android debug signing certificate' not in _names(f2)
+
+def test_signing_block_v2_v3_detection():
+    _write_apk('/tmp/test-v23.apk',{'META-INF/CERT.RSA':b'fake-cert',
+        'META-INF/CERT.SF':b'x','META-INF/MANIFEST.MF':b'x'})
+    _insert_signing_block('/tmp/test-v23.apk',[0x7109871a,0xf05368c0,0xdeadbeef])
+    m,f,_,_,_=audit_apk('/tmp/test-v23.apk')
+    assert m['signing']['schemes']==['v1','v2','v3']
+    assert m['signing']['signing_block']['pair_ids'][-1]=='0xdeadbeef'
+    assert 'v1-only signing' not in _names(f)
+    assert 'Signing signature present' in _names(f)
+    # plain zip: no block, no crash
+    _write_apk('/tmp/test-plain.apk')
+    with open('/tmp/test-plain.apk','rb') as fh:
+        import os as _os
+        block=inspect_signing_block(fh,_os.fstat(fh.fileno()).st_size)
+    assert block['present'] is False
+
+def test_sdk_fingerprint_dex_and_manifest():
+    f,_=scan_bytes(b'Lcom/google/firebase/analytics/FirebaseAnalytics; '
+                   b'com.appsflyer.AppsFlyerLib io.sentry.Sentry '
+                   b'com.facebooker.NotFacebook','classes.dex')
+    names=_names(f)
+    assert {'SDK present: Firebase','SDK present: AppsFlyer',
+            'SDK present: Sentry'}<=names
+    assert 'SDK present: Facebook SDK' not in names
+    assert all(x['severity']=='info' for x in f if x['type']=='sdk')
+    assert len(SDKS)>=15
+    # manifest-declared SDK component, de-duplicated against DEX match
+    m=_manifest_xml(children=[('provider',{'name':'com.facebook.FacebookContentProvider',
+                                           'exported':False})])
+    f2,_,_=audit(m,fingerprint_sdks('com.facebook.FacebookSdk','classes.dex'),[])
+    assert [x['name'] for x in f2].count('SDK present: Facebook SDK')==1
+
+def test_native_inventory_and_findings():
+    native=inventory_native([('lib/armeabi-v7a/liba.so',10),
+                             ('lib/armeabi-v7a/libpairipcore.so',10),
+                             ('assets/readme.txt',5)])
+    assert native['abis']==['armeabi-v7a'] and native['only_32bit'] is True
+    assert native['protection_libs']==['Google PairIP']
+    _write_apk('/tmp/test-native.apk',{'lib/x86/liba.so':b'\x7fELF'})
+    m,f,_,_,_=audit_apk('/tmp/test-native.apk')
+    assert {'Native libraries present','No 64-bit native library',
+            'No known protection library filename observed'}<=_names(f)
+    detail=[x['detail'] for x in f
+            if x['name']=='No known protection library filename observed'][0]
+    assert 'does not prove' in detail  # cautious wording, not a claim
+
+def test_hardening_markers_are_info():
+    f,_=scan_bytes(b'frida-gadget de.robv.android.xposed','classes.dex')
+    markers=[x for x in f if x['type']=='hardening']
+    assert {x['name'] for x in markers}=={'Frida marker','Xposed marker'}
+    assert all(x['severity']=='info' for x in markers)
+
+def test_fail_on_exit_codes():
+    import contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli_main(['demo','--fail-on','critical'])==1
+        assert cli_main(['demo'])==0
+        _write_apk('/tmp/test-clean.apk',{'META-INF/CERT.RSA':b'fake-cert',
+            'META-INF/CERT.SF':b'x','META-INF/MANIFEST.MF':b'x'})
+        assert cli_main(['scan','/tmp/test-clean.apk','--fail-on','critical'])==0
+        # info findings exist (signing present), so the info gate trips
+        assert cli_main(['scan','/tmp/test-clean.apk','--fail-on','info'])==1
+
+def test_sarif_structure_and_no_secrets():
+    build_demo_apk('/tmp/test-demo.apk')
+    m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
+    doc=_json2.loads(report.to_sarif(m,f,score,g,urls,artifact='demo.apk'))
+    assert doc['version']=='2.1.0' and '$schema' in doc
+    run=doc['runs'][0]
+    driver=run['tool']['driver']
+    assert driver['name']=='APK Auditor' and driver['version']==apkauditor.__version__
+    rule_ids={r['id'] for r in driver['rules']}
+    assert run['results'] and all(r['ruleId'] in rule_ids for r in run['results'])
+    assert all(r['level'] in ('error','warning','note') for r in run['results'])
+    assert all(r['locations'][0]['physicalLocation']['artifactLocation']['uri']
+               for r in run['results'])
+    text=_json2.dumps(doc)
+    assert 'FAKE1234567890AB' not in text and 'FAKEFAKEFAKE1234' not in text
+
+def test_demo_covers_v13_and_version():
+    assert apkauditor.__version__=='1.3.0'
+    build_demo_apk('/tmp/test-demo.apk')
+    m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
+    assert {'Possible Android debug signing certificate','v1-only signing',
+            'SDK present: Firebase','SDK present: AppsFlyer',
+            'Native libraries present','Frida marker'}<=_names(f)
+    assert m['sdks']==['AppsFlyer','Firebase']
+    assert m['native_libraries']['abis']==['arm64-v8a','armeabi-v7a']
+    assert all(x['category'] in REMEDIATION and x['fix'] for x in f)

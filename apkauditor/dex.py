@@ -1,5 +1,6 @@
 """DEX/resource string scanning: secrets, endpoints, crypto misuse."""
 import base64,binascii,re
+from .fingerprint import fingerprint_sdks,scan_hardening_markers
 from urllib.parse import urlsplit,urlunsplit
 
 PATTERNS=[
@@ -157,6 +158,8 @@ def scan_bytes(data,source):
         if re.search(pat,text):
             findings.append({'type':'crypto','name':name,'severity':sev,'source':source,'evidence':name})
     findings+=scan_fixed_material(text,source)
+    findings+=fingerprint_sdks(text,source)
+    findings+=scan_hardening_markers(text,source)
     urls=sorted(set(redact_url(u) for u in URL_RE.findall(text)))
     urls=[u for u in urls if 'schemas.android.com' not in u and 'www.w3.org' not in u][:200]
     return findings,urls

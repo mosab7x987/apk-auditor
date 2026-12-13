@@ -3,6 +3,7 @@
 Every finding carries a category and a concrete fix; REMEDIATION holds
 the per-category guidance reports print alongside the sorted findings.
 """
+from .fingerprint import fingerprint_sdks
 DANGEROUS={
  'android.permission.SEND_SMS':('critical','Send SMS (premium-rate fraud risk)'),
  'android.permission.READ_SMS':('high','Read SMS (OTP theft)'),
@@ -35,6 +36,10 @@ REMEDIATION={
  'secret':'Remove and rotate the secret; fetch credentials from a server or use the Android Keystore, never ship them in the APK.',
  'crypto':'Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.',
  'webview':'Disable JavaScript unless required, never expose addJavascriptInterface to untrusted content, and validate loaded URLs.',
+ 'signing':'Sign releases with a private release key (never the Android debug key), prefer v2/v3 signing, and record the certificate fingerprint to detect unexpected re-signing.',
+ 'sdk':'Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.',
+ 'native':'Ship 64-bit native libraries, keep them updated, and do not rely on native code alone for secrets or tamper resistance.',
+ 'hardening':'Confirm whether these markers are detection code or bundled tooling; static strings alone cannot tell, so verify in the source/build.',
 }
 
 def grade(score):
@@ -52,13 +57,13 @@ def _weak_permission(level):
     return str(level or '').split('|')[0].strip().lower() in ('normal','dangerous')
 
 def _category(dex_finding):
-    if dex_finding['type']=='secret': return 'secret'
+    if dex_finding['type'] in ('secret','sdk','hardening'): return dex_finding['type']
     return 'webview' if dex_finding['name'].startswith('WebView') else 'crypto'
 
 def audit(manifest,dex_findings,urls):
     f=[]
-    def add(name,sev,detail,fix,category='manifest'):
-        f.append({'name':name,'severity':sev,'detail':detail,'fix':fix,'type':category,'category':category})
+    def add(name,sev,detail,fix,category='manifest',source='AndroidManifest.xml'):
+        f.append({'name':name,'severity':sev,'detail':detail,'fix':fix,'type':category,'category':category,'source':source})
     for p in manifest.get('permissions',[]):
         if p in DANGEROUS:
             sev,desc=DANGEROUS[p]
@@ -157,13 +162,98 @@ def audit(manifest,dex_findings,urls):
             add('Browsable custom-scheme deep link','medium',
                 '%s handles %s; any app or web page can invoke it with attacker-controlled parameters'%(link['component'],target),
                 'Validate/sanitise all deep-link parameters; prefer verified https app links.','deep-link')
+
+    # --- Signing (only when the caller inventoried it; see signing.py) ---
+    signing=manifest.get('signing')
+    if signing is not None:
+        v1=signing.get('v1') or {}; block=signing.get('signing_block') or {}
+        schemes=signing.get('schemes') or []
+        certs=v1.get('cert_blocks') or []
+        if not schemes and not block.get('present'):
+            add('No signing signature found','high',
+                'No META-INF v1 signature files and no APK Signing Block (v2/v3) detected; '
+                'an unsigned APK normally cannot be installed, so treat this build as untrusted',
+                'Sign the release with a private release key using v2/v3 (and v1 if needed).',
+                'signing','META-INF/')
+        else:
+            fps=', '.join('%s sha256:%s'%(c['name'],c['sha256'][:16]+'…')
+                          if c.get('sha256') else '%s (not fingerprinted: size cap)'%c['name']
+                          for c in certs)
+            detail='schemes: %s'%((', '.join(schemes)) or 'signing block (unrecognised pair IDs)')
+            if fps: detail+='; v1 cert block '+fps
+            if block.get('present'):
+                detail+='; APK Signing Block present (%s bytes, pair IDs %s)'%(
+                    block.get('size'),', '.join(block.get('pair_ids') or ['none read']))
+            detail+=' (presence/fingerprint only; X.509 contents and signatures not verified)'
+            add('Signing signature present','info',detail,
+                'Record the fingerprint and compare it across releases to detect re-signing.',
+                'signing',certs[0]['name'] if certs else 'APK Signing Block')
+            if certs and not (v1.get('signature_files') and v1.get('manifest_files')):
+                add('Incomplete v1 signature files','medium',
+                    'META-INF has %s but is missing %s'%(
+                        ', '.join(c['name'] for c in certs),
+                        ' and '.join(x for x,present in
+                            (('.MF manifest',v1.get('manifest_files')),
+                             ('.SF signature file',v1.get('signature_files'))) if not present)),
+                    'Re-sign the APK so META-INF contains matching .MF/.SF/certificate files.',
+                    'signing','META-INF/')
+            if schemes==['v1'] and not block.get('present'):
+                add('v1-only signing','low',
+                    'Only JAR (v1) signing detected, no v2/v3 APK Signing Block; '
+                    'v1 does not protect the whole APK file',
+                    'Enable APK Signature Scheme v2/v3 signing for release builds.',
+                    'signing','META-INF/')
+        if signing.get('debug_marker'):
+            add('Possible Android debug signing certificate','high',
+                'A META-INF certificate block contains the "Android Debug" subject string '
+                '(heuristic: X.509 not parsed); debug keys are publicly known, so anyone '
+                'could re-sign a modified build with the same identity',
+                'Re-sign with a private release key and rotate any trust pinned to the debug key.',
+                'signing',certs[0]['name'] if certs else 'META-INF/')
+    # --- Native libraries (entry names only; contents not scanned) ---
+    native=manifest.get('native_libraries')
+    if native is not None and native.get('libraries'):
+        libs=native['libraries']
+        names=', '.join(sorted({l['name'] for l in libs})[:10])
+        if len({l['name'] for l in libs})>10: names+=' …'
+        add('Native libraries present','info',
+            '%d .so file(s), ABIs: %s; libraries: %s (contents not scanned)'%(
+                len(libs),', '.join(native.get('abis') or ['unknown']),names),
+            'Keep native dependencies updated; audit them separately if they handle secrets.',
+            'native',libs[0]['path'])
+        if native.get('only_32bit'):
+            add('No 64-bit native library','low',
+                'Native libraries ship only for 32-bit ABIs (%s); 64-bit-only devices '
+                'cannot load them and current stores require 64-bit support'%', '.join(native['abis']),
+                'Build and ship arm64-v8a (and x86_64 if needed) native libraries.',
+                'native',libs[0]['path'])
+        if native.get('protection_libs'):
+            add('Known protection/packer library filename','info',
+                'Filename matches: %s (filename-only heuristic; presence of the file '
+                'does not prove the protection is active)'%', '.join(native['protection_libs']),
+                'Confirm the protection product/version in the build configuration.',
+                'native',libs[0]['path'])
+        else:
+            add('No known protection library filename observed','info',
+                'No .so filename matches the known packer/protection list. This does '
+                'not prove the app lacks protection: it may live in DEX, use renamed '
+                'libraries, or be enforced server-side',
+                'Verify tamper/anti-debug controls in source if the threat model needs them.',
+                'native',libs[0]['path'])
+    # SDKs declared in the manifest (component/permission names); DEX-string
+    # matches arrive via dex_findings and are de-duplicated by name below.
+    manifest_text=' '.join([c.get('name','') for c in manifest.get('components',[])]
+                           +list(manifest.get('permissions',[])))
+    dex_findings=list(dex_findings)+fingerprint_sdks(manifest_text,'AndroidManifest.xml')
     seen=set()
     for d in dex_findings:
-        if d['type']=='crypto' and d['name'] in seen: continue
+        if d['type'] in ('crypto','sdk','hardening') and d['name'] in seen: continue
         seen.add(d['name'])
         cat=_category(d)
         f.append({'name':d['name'],'severity':d['severity'],'type':d['type'],'category':cat,
-                  'detail':'%s in %s'%(d['evidence'],d['source']),
+                  'source':d['source'],
+                  'detail':d['evidence'] if d['type'] in ('sdk','hardening')
+                           else '%s in %s'%(d['evidence'],d['source']),
                   'fix':'Remove/rotate the secret; move to server or secure storage.' if d['type']=='secret' else REMEDIATION[cat]})
     f.sort(key=lambda x:(ORDER[x['severity']],x['category'],x['name']))
     score=max(0,100-sum(WEIGHT[x['severity']] for x in f))
