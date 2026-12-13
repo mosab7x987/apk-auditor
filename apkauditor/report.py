@@ -46,6 +46,32 @@ def terminal(manifest,findings,score,grade,urls):
             ', '.join(native.get('abis') or ['none'])))
     if manifest.get('sdks'):
         lines.append('SDKs detected (presence only): '+', '.join(manifest['sdks']))
+    risk=manifest.get('permission_risk')
+    if risk:
+        lines.append('Permission risk: %s (%d/100) — %s'
+                     %(risk['level'],risk['score'],risk['explanation']))
+    dex=manifest.get('dex_inventory')
+    if dex and (dex.get('files') or dex.get('malformed')):
+        top=', '.join('%s %d'%(t['package'],t['classes'])
+                      for t in dex.get('top_packages',[])[:5])
+        line=('DEX classes: %d defined (%d unique) in %d package(s)'
+              %(dex['total_classes'],dex['unique_classes'],
+                dex['distinct_packages']))
+        if top: line+='; largest: '+top
+        if dex.get('malformed'):
+            line+='; unparseable: '+', '.join(m['name'] for m in dex['malformed'])
+        lines.append(line)
+    res=manifest.get('resources')
+    if res and res.get('present'):
+        if res.get('parsed'):
+            lines.append('resources.arsc: %d string(s) from %d pool(s) '
+                         '(%d UTF-8, %d UTF-16)%s'
+                         %(res['strings_extracted'],res['string_pools'],
+                           res['utf8_pools'],res['utf16_pools'],
+                           '; truncated at caps' if res.get('truncated') else ''))
+        else:
+            lines.append('resources.arsc: present but string pools not parsed '
+                         '(%s)'%'; '.join(res.get('warnings') or ['unknown']))
     for x in findings:
         lines.append('[%-8s] (%s) %s — %s'%(x['severity'].upper(),
                      x.get('category') or x.get('type') or '',x['name'],x['detail']))
@@ -102,6 +128,20 @@ def _inventory_line(manifest):
             len(native.get('libraries') or []),', '.join(native.get('abis') or ['none'])))
     if manifest.get('sdks'):
         parts.append('SDKs (presence only): '+', '.join(manifest['sdks']))
+    risk=manifest.get('permission_risk')
+    if risk:
+        parts.append('Permission risk: %s (%d/100)'%(risk['level'],risk['score']))
+    dex=manifest.get('dex_inventory')
+    if dex and dex.get('files'):
+        top=', '.join('%s %d'%(t['package'],t['classes'])
+                      for t in dex.get('top_packages',[])[:5])
+        parts.append('DEX classes: %d in %d package(s)%s'
+                     %(dex['total_classes'],dex['distinct_packages'],
+                       '; largest: '+top if top else ''))
+    res=manifest.get('resources')
+    if res and res.get('present') and res.get('parsed'):
+        parts.append('resources.arsc strings: %d from %d pool(s)'
+                     %(res['strings_extracted'],res['string_pools']))
     return ' · '.join(parts)
 
 # --- SARIF 2.1.0 export ---------------------------------------------------

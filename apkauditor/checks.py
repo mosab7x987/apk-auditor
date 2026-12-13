@@ -45,6 +45,82 @@ REMEDIATION={
 def grade(score):
     return 'A' if score>=90 else 'B' if score>=75 else 'C' if score>=60 else 'D' if score>=40 else 'F'
 
+# --- Combined permission risk ----------------------------------------------
+# Individual dangerous permissions are scored as findings above; this
+# aggregates them into one triage number because combinations matter
+# (read+send SMS is worse than either alone). It is a heuristic over
+# the *declared* permission set only: it cannot see runtime grants,
+# purpose, or data handling, so a high score is a prompt to justify
+# the set, not evidence of misuse -- a messaging app legitimately
+# needs SMS permissions.
+_RISK_POINTS={'critical':30,'high':18,'medium':10}
+_RISK_COMBOS=[
+ ({'android.permission.READ_SMS','android.permission.SEND_SMS'},15,
+  'read + send SMS (intercept and reply to messages/OTPs)'),
+ ({'android.permission.CAMERA','android.permission.RECORD_AUDIO'},12,
+  'camera + microphone (full audio/video capture)'),
+ ({'android.permission.ACCESS_FINE_LOCATION','android.permission.RECORD_AUDIO'},12,
+  'precise location + microphone (whereabouts plus ambient audio)'),
+ ({'android.permission.READ_CONTACTS','android.permission.READ_SMS'},10,
+  'contacts + SMS (social graph plus message content)'),
+ ({'android.permission.READ_CONTACTS','android.permission.SEND_SMS'},10,
+  'contacts + send SMS (message the whole address book)'),
+ ({'android.permission.BIND_ACCESSIBILITY_SERVICE',
+   'android.permission.SYSTEM_ALERT_WINDOW'},20,
+  'accessibility + overlay (observe and impersonate other apps\' UI)'),
+ ({'android.permission.REQUEST_INSTALL_PACKAGES',
+   'android.permission.QUERY_ALL_PACKAGES'},10,
+  'enumerate + install packages (targeted dropper behaviour)'),
+ ({'android.permission.READ_CALL_LOG','android.permission.RECORD_AUDIO'},12,
+  'call log + microphone'),
+ ({'android.permission.ACCESS_FINE_LOCATION','android.permission.READ_CONTACTS'},8,
+  'precise location + contacts'),
+]
+
+def permission_risk(permissions):
+    """Aggregate dangerous-permission risk: score/level + explanation.
+
+    Score is capped at 100. Only permissions in DANGEROUS contribute;
+    the rest are counted as ``other_permissions``. The explanation
+    names the largest contributors and any combination bonuses so the
+    number is auditable rather than oracular.
+    """
+    perms=list(dict.fromkeys(permissions or []))  # dedupe, keep order
+    dangerous=[]; score=0
+    for p in perms:
+        if p in DANGEROUS:
+            sev,desc=DANGEROUS[p]
+            points=_RISK_POINTS[sev]; score+=points
+            dangerous.append({'permission':p,'severity':sev,
+                              'points':points,'description':desc})
+    dangerous.sort(key=lambda d:(-d['points'],d['permission']))
+    held=set(perms); combos=[]
+    for needed,points,why in _RISK_COMBOS:
+        if needed<=held:
+            score+=points
+            combos.append({'permissions':sorted(needed),'points':points,
+                           'explanation':why})
+    score=min(100,score)
+    level=('none' if score==0 else 'low' if score<20 else
+           'moderate' if score<40 else 'high' if score<65 else 'very high')
+    if not dangerous:
+        explanation='No dangerous permissions declared.'
+    else:
+        top=', '.join('%s (+%d)'%(d['permission'].split('.')[-1],d['points'])
+                      for d in dangerous[:4])
+        if len(dangerous)>4: top+=' and %d more'%(len(dangerous)-4)
+        explanation='%d dangerous permission(s): %s.'%(len(dangerous),top)
+        if combos:
+            explanation+=' Combination bonus: '+'; '.join(
+                '%s (+%d)'%(c['explanation'],c['points']) for c in combos)+'.'
+    return {'score':score,'level':level,'dangerous':dangerous,
+            'combos':combos,
+            'other_permissions':len(perms)-len(dangerous),
+            'explanation':explanation,
+            'disclaimer':'Heuristic over declared permissions only; it does '
+                         'not prove misuse -- judge against the app\'s purpose '
+                         'and runtime grant behaviour.'}
+
 def _weak_permission(level):
     """True if a <permission> protectionLevel is normal/dangerous.
 
@@ -68,6 +144,15 @@ def audit(manifest,dex_findings,urls):
         if p in DANGEROUS:
             sev,desc=DANGEROUS[p]
             add('Dangerous permission: '+p.split('.')[-1],sev,desc,'Request only if essential; justify in store listing.','permission')
+    # Combined view of the same set (info only: the individual findings
+    # above already carry the score weight, this must not double-count).
+    risk=permission_risk(manifest.get('permissions',[]))
+    manifest['permission_risk']=risk
+    if risk['dangerous']:
+        add('Combined permission risk: %s (%d/100)'%(risk['level'],risk['score']),
+            'info',risk['explanation']+' '+risk['disclaimer'],
+            'Justify the permission set as a whole, not just each permission.',
+            'permission')
     if manifest.get('debuggable'):
         add('Debuggable build','critical','android:debuggable=true in release','Set debuggable=false for release builds.')
     if manifest.get('test_only'):

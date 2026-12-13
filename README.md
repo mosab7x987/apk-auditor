@@ -30,8 +30,23 @@ with concrete fixes.
 - **Network security config** — the referenced `res/xml` config is extracted
   and parsed (cleartext domains, user-CA trust anchors outside
   debug-overrides, pin-set presence, debug-overrides); see Limits below
-- **Dangerous permissions** — 18 scored permissions (SMS, accessibility, device admin, overlay…)
-- **Secret hunting** — 24 patterns in DEX/assets: AWS, Google/Firebase, Stripe, GitHub,
+- **Dangerous permissions** — 18 scored permissions (SMS, accessibility, device admin, overlay…),
+  plus a **combined permission-risk score** (0–100, none→very high) that adds
+  combination bonuses (read+send SMS, camera+microphone, accessibility+overlay…)
+  with a written explanation of the largest contributors. It is a heuristic
+  over *declared* permissions only — a prompt to justify the set, not proof
+  of misuse — and it is reported as info so it never double-counts the
+  individual permission findings
+- **resources.arsc string pools** — the compiled resource table's string pools
+  (global + per-package type/key pools, UTF-8 **and** UTF-16) are decoded with
+  bounds/caps and scanned with the same secret/URL patterns, so secrets hidden
+  in UTF-16 resource strings are found and redacted; only pool/string counts
+  enter the report, never the strings themselves (see Limits)
+- **DEX class inventory** — structural parse of header/string_ids/type_ids/
+  class_defs per DEX file (multidex aggregated): defined/unique class counts,
+  distinct packages and the largest packages. No method code is read;
+  obfuscated package names are reported as packaged
+- **Secret hunting** — 24 patterns in DEX/assets/resources: AWS, Google/Firebase, Stripe, GitHub,
   JWT, private keys, webhooks, DB URIs, hardcoded passwords/API keys (always redacted)
 - **Crypto misuse** — ECB, DES, MD5/SHA-1, trust-all certs, hostname bypass, plus
   a *heuristic* fixed key/IV scan of DEX strings: labelled key/IV literals of
@@ -55,6 +70,13 @@ with concrete fixes.
   not prove absence of protection). Library contents are not scanned.
   Frida/Xposed/Magisk/root-check marker strings are reported as info —
   they appear in detection code as often as in bundled tooling
+- **Diff mode** — `apk-auditor diff old new` (or `scan new.apk --diff old`)
+  compares two APKs and/or JSON reports: permissions, components (including
+  exported changes), findings added/removed/severity-changed, URLs, SDKs,
+  score and permission-risk deltas. It exits `1` on regression (score drop,
+  new medium+ finding, new dangerous permission, newly exported component,
+  higher permission risk) unless `--no-fail` is given; `--json` writes the
+  diff as JSON
 - **CI gate** — `--fail-on <severity>` exits non-zero when any finding is at
   that severity or higher (`critical>high>medium>low>info`)
 - **SARIF export** — `--sarif report.sarif` writes SARIF 2.1.0 (rules +
@@ -82,6 +104,8 @@ cd apk-auditor
 python3 -m apkauditor demo
 python3 -m apkauditor scan app.apk --html report.html --json report.json
 python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high  # CI gate
+python3 -m apkauditor diff old.apk new.apk          # exit 1 on regression
+python3 -m apkauditor scan new.apk --diff old.json  # APK vs saved JSON report
 ```
 
 `--fail-on` exits `1` if any finding is at the given severity or higher,
@@ -92,13 +116,16 @@ python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high  # CI gat
 
 ```text
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
-Permissions: 7  Components: 4  URLs: 2
-Score 0/100  Grade F  Findings 38
-By severity: critical 4  high 13  medium 10  low 4  info 7
-By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 6  sdk 2  secret 4  signing 3  webview 1
+Permissions: 7  Components: 4  URLs: 3
+Score 0/100  Grade F  Findings 40
+By severity: critical 4  high 14  medium 10  low 4  info 8
+By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 7  sdk 2  secret 5  signing 3  webview 1
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
+Permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8).
+DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 3, com.appsflyer 1, com.google.firebase.analytics 1
+resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
            fix: Set debuggable=false for release builds.
 [CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
@@ -116,7 +143,10 @@ SDKs detected (presence only): AppsFlyer, Firebase
 | Network config | cleartext domains, user CAs, debug-overrides, no pinning |
 | Components | exported (explicit or inferred) without/weak/partial permission |
 | Deep links | browsable custom-scheme/http, https without autoVerify |
-| Permissions | SEND_SMS, accessibility, device admin, overlay, install packages |
+| Permissions | SEND_SMS, accessibility, device admin, overlay, install packages; combined risk score + combos |
+| Resources | resources.arsc string pools (UTF-8/UTF-16) scanned for secrets/URLs |
+| DEX inventory | defined/unique classes, largest packages, malformed DEX noted |
+| Diff | permissions/components/findings added-removed, regression exit code |
 | Secrets | cloud keys, tokens, JWT, private keys, DB URIs, hardcoded passwords |
 | Crypto | ECB/DES, MD5/SHA-1, fixed key/IV heuristic, trust-all TLS |
 | WebView | addJavascriptInterface, JavaScript enabled |
@@ -153,6 +183,21 @@ SDKs detected (presence only): AppsFlyer, Firebase
   filename shows something is packaged, not that it executes, is
   configured, or collects data; renamed/shaded SDKs and renamed native
   libraries evade the lists, and native code itself is not scanned.
+- **resources.arsc is string pools only.** Type entries, configurations,
+  styled-string spans and resource-id → name mapping are not decoded, so an
+  extracted string cannot be attributed to a named resource, and values
+  stored outside string pools (raw file resources, `res/` XML other than the
+  network config) are not scanned. Pool/string counts are capped; truncation
+  is reported, not hidden. (This also means a numeric `networkSecurityConfig`
+  resource id still cannot be resolved by name — see above.)
+- **DEX inventory is structural.** Class counts/packages come from
+  `class_defs`; methods, fields and code are not analysed, and a class that
+  is defined but never loaded still counts.
+- **Permission risk and diff are heuristics.** The risk score sees declared
+  permissions, not runtime grants or purpose. Diff identifies findings by
+  (category, name, source), so a renamed finding shows as removed+added;
+  reports from older versions lack permission-risk/DEX fields and those
+  deltas are skipped rather than guessed.
 - Scores are a triage heuristic (fixed weights per severity), not a risk rating.
 
 ## Ethics — authorized use only
@@ -168,6 +213,7 @@ any real secret you discover.
 - [ ] Native library (.so) string scanning
 - [x] Intent-filter deep-link analysis
 - [ ] Obfuscation / packer detection
+- [x] resources.arsc string-pool scanning, DEX class inventory, permission-risk score, diff mode
 - [ ] Arabic report template
 
 ## Author

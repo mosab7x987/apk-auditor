@@ -1,10 +1,12 @@
-import argparse,io,os,sys,zipfile
+import argparse,io,json,os,sys,zipfile
 from .manifest import parse_manifest,build_axml,parse_network_security_config
-from .dex import scan_bytes
+from .dex import scan_bytes,scan_text,parse_dex_inventory,summarise_dex,build_dex
+from .resources import parse_resources_arsc,summarise_resources,build_arsc
 from .checks import audit,ORDER
 from .signing import inspect_v1,inspect_signing_block,summarise
 from .fingerprint import inventory_native
 from . import report
+from .diff import compare,format_diff
 
 # Zip-bomb guards: decompressed-size caps checked from ZipInfo.file_size
 # before reading, and enforced again while reading in case headers lie.
@@ -96,15 +98,44 @@ def audit_apk(path):
         signing,native,used=_collect_signing_and_native(path,z,infos,total)
         total+=used
         manifest['signing']=signing; manifest['native_libraries']=native
+        dex_inventories=[]; resources_info={'present':False}
         for info in infos:
             n=info.filename
             if (n.startswith('classes') and n.endswith('.dex')) or n=='resources.arsc' or n.startswith('assets/'):
-                if info.file_size>MAX_ENTRY_SIZE or total+info.file_size>MAX_TOTAL_SIZE: continue
+                if info.file_size>MAX_ENTRY_SIZE or total+info.file_size>MAX_TOTAL_SIZE:
+                    if n=='resources.arsc':
+                        resources_info={'present':True,'parsed':False,
+                            'warnings':['resources.arsc skipped: size cap']}
+                    continue
                 try: data=_read_capped(z,info,min(MAX_ENTRY_SIZE,MAX_TOTAL_SIZE-total))
                 except Exception: continue
                 if data is None: continue
                 total+=len(data)
+                if n.startswith('classes') and n.endswith('.dex'):
+                    dex_inventories.append(parse_dex_inventory(data,n))
+                if n=='resources.arsc':
+                    # Decoded string pools first (UTF-16 values are
+                    # invisible to the raw byte scan), then the raw
+                    # bytes as before for anything outside the pools.
+                    # Identical findings from both passes are deduped
+                    # below; extracted strings never enter the report.
+                    parsed=parse_resources_arsc(data)
+                    resources_info=summarise_resources(parsed)
+                    if parsed['strings']:
+                        f,u=scan_text('\n'.join(parsed['strings']),n)
+                        findings+=f; urls+=u
                 f,u=scan_bytes(data,n); findings+=f; urls+=u
+        manifest['dex_inventory']=summarise_dex(dex_inventories)
+        manifest['resources']=resources_info
+    # One finding per (type,name,evidence,source): the resources.arsc
+    # decoded+raw passes and duplicated multidex strings would
+    # otherwise double-report the same redacted evidence.
+    seen=set(); deduped=[]
+    for f in findings:
+        key=(f.get('type'),f.get('name'),f.get('evidence'),f.get('source'))
+        if key in seen: continue
+        seen.add(key); deduped.append(f)
+    findings=deduped
     urls=sorted(set(urls))
     all_f,score,grade=audit(manifest,findings,urls)
     manifest['sdks']=sorted({x['name'].split(': ',1)[1] for x in all_f
@@ -130,12 +161,30 @@ def build_demo_apk(path):
       ('service',{'name':'.SyncService','exported':True})])]
     fake_aws='AKIA'+'FAKE1234567890AB'
     fake_stripe='sk_'+'live_FAKEFAKEFAKE1234'
-    dex=('demo strings '+fake_aws+' '+fake_stripe+' api_key="FAKEKEY1234567890" '
-         'password="hunter2demo" AES/ECB/PKCS5Padding "MD5" addJavascriptInterface '
-         'https://api.demo.example.com/v1/users http://insecure.demo.example.com/login '
-         'aes_key="00112233445566778899aabbccddeeff" iv="0123456789abcdef" '
-         'Lcom/google/firebase/analytics/FirebaseAnalytics; com.appsflyer.AppsFlyerLib '
-         'frida-gadget').encode()
+    fake_google='AIza'+('FAKE1234567890'*3)[:35]
+    # Structurally real (synthetic) DEX: defined classes across a few
+    # packages plus the literal strings the scanner hunts for.
+    dex=build_dex(
+        ['Lcom/demo/vulnerable/MainActivity;',
+         'Lcom/demo/vulnerable/DeepLinkActivity;',
+         'Lcom/demo/vulnerable/DataProvider;',
+         'Lcom/google/firebase/analytics/FirebaseAnalytics;',
+         'Lcom/appsflyer/AppsFlyerLib;'],
+        extra_strings=[fake_aws,fake_stripe,
+         'api_key="fakefakefake1234"','password="fake-password"',
+         'AES/ECB/PKCS5Padding','"MD5"','addJavascriptInterface',
+         'https://api.demo.example.com/v1/users',
+         'http://insecure.demo.example.com/login',
+         'aes_key="00112233445566778899aabbccddeeff"',
+         'iv="0123456789abcdef"','frida-gadget'])
+    # resources.arsc with a UTF-8 global pool and a UTF-16 package pool;
+    # the fake Google API key lives in the UTF-16 pool, where a raw
+    # byte scan cannot see it -- only string-pool decoding finds it.
+    arsc=build_arsc(
+        global_pool=('utf-8',['Demo App',
+            'https://resources.demo.example.com/config?token=fake-token-value']),
+        package_pools=[('utf-16',['app_name','welcome_message',fake_google])],
+        package_name='com.demo.vulnerable')
     nsc=build_axml([('network-security-config',{},[
       ('base-config',{'cleartextTrafficPermitted':True},[
         ('trust-anchors',{},[('certificates',{'src':'user'})])]),
@@ -144,6 +193,7 @@ def build_demo_apk(path):
     with zipfile.ZipFile(path,'w') as z:
         z.writestr('AndroidManifest.xml',build_axml(elements))
         z.writestr('classes.dex',dex)
+        z.writestr('resources.arsc',arsc)
         z.writestr('res/xml/network_security_config.xml',nsc)
         # v1-only signing with a (fake) debug-certificate subject marker.
         z.writestr('META-INF/MANIFEST.MF','Manifest-Version: 1.0\n')
@@ -153,11 +203,43 @@ def build_demo_apk(path):
         z.writestr('lib/armeabi-v7a/libdemo.so',b'\x7fELF fake native library')
     return path
 
+def _load_for_diff(path):
+    """Load an APK or a JSON report into the report-dict shape diff uses."""
+    with open(path,'rb') as fh:
+        head=fh.read(4096)
+    if path.lower().endswith('.json') or head.lstrip()[:1]==b'{':
+        doc=json.loads(open(path,encoding='utf-8').read())
+        if not isinstance(doc,dict) or 'manifest' not in doc or 'findings' not in doc:
+            raise ValueError('%s is not an APK Auditor JSON report'%path)
+        return doc
+    manifest,findings,score,grade,urls=audit_apk(path)
+    return {'manifest':manifest,'findings':findings,'score':score,
+            'grade':grade,'urls':urls}
+
+def _run_diff(old_path,new_report,json_path,no_fail):
+    diff=compare(_load_for_diff(old_path),new_report)
+    print(format_diff(diff))
+    if json_path:
+        open(json_path,'w').write(json.dumps(diff,indent=2,default=str))
+        print('JSON:',json_path)
+    return 1 if diff['regression'] and not no_fail else 0
+
 def main(argv=None):
     ap=argparse.ArgumentParser(prog='apkauditor',description='Authorized Android APK security auditor')
     sub=ap.add_subparsers(dest='cmd',required=True)
     s=sub.add_parser('scan'); s.add_argument('apk')
+    s.add_argument('--diff',metavar='OLD',
+        help='compare against an older APK or JSON report; exit non-zero '
+             'on regression (see diff subcommand)')
+    s.add_argument('--no-fail',action='store_true',
+        help='with --diff: always exit 0, even on regression')
     d=sub.add_parser('demo')
+    df=sub.add_parser('diff',help='compare two APKs and/or JSON reports (old new); '
+        'exit 1 on regression: score drop, new medium+ finding, new dangerous '
+        'permission, newly exported component, or higher permission risk')
+    df.add_argument('old'); df.add_argument('new')
+    df.add_argument('--json'); df.add_argument('--no-fail',action='store_true',
+        help='always exit 0, even on regression')
     for p in (s,d):
         p.add_argument('--json'); p.add_argument('--html')
         p.add_argument('--sarif',help='write SARIF 2.1.0 results to this path')
@@ -165,6 +247,8 @@ def main(argv=None):
             help='exit non-zero if any finding is at this severity or higher '
                  '(critical>high>medium>low>info); for CI gates')
     a=ap.parse_args(argv)
+    if a.cmd=='diff':
+        return _run_diff(a.old,_load_for_diff(a.new),a.json,a.no_fail)
     path=a.apk if a.cmd=='scan' else build_demo_apk('/tmp/apkauditor-demo.apk')
     manifest,findings,score,grade,urls=audit_apk(path)
     print(report.terminal(manifest,findings,score,grade,urls))
@@ -174,6 +258,11 @@ def main(argv=None):
         open(a.sarif,'w').write(report.to_sarif(manifest,findings,score,grade,urls,
                                                 artifact=os.path.basename(path)))
         print('SARIF:',a.sarif)
+    if getattr(a,'diff',None):
+        rc=_run_diff(a.diff,{'manifest':manifest,'findings':findings,
+                             'score':score,'grade':grade,'urls':urls},
+                     None,a.no_fail)
+        if rc: return rc
     if a.fail_on and any(ORDER[x['severity']]<=ORDER[a.fail_on] for x in findings):
         print('FAIL: findings at or above %s severity'%a.fail_on)
         return 1

@@ -1,11 +1,14 @@
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
-Permissions: 7  Components: 4  URLs: 2
-Score 0/100  Grade F  Findings 38
-By severity: critical 4  high 13  medium 10  low 4  info 7
-By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 6  sdk 2  secret 4  signing 3  webview 1
+Permissions: 7  Components: 4  URLs: 3
+Score 0/100  Grade F  Findings 40
+By severity: critical 4  high 14  medium 10  low 4  info 8
+By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 7  sdk 2  secret 5  signing 3  webview 1
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
+Permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8).
+DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 3, com.appsflyer 1, com.google.firebase.analytics 1
+resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
            fix: Set debuggable=false for release builds.
 [CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
@@ -34,9 +37,11 @@ SDKs detected (presence only): AppsFlyer, Firebase
            fix: Request only if essential; justify in store listing.
 [HIGH    ] (permission) Dangerous permission: RECORD_AUDIO — Microphone
            fix: Request only if essential; justify in store listing.
-[HIGH    ] (secret) Hardcoded API key — api_ke****(len=27) in classes.dex
+[HIGH    ] (secret) Google API key — AIzaFA****(len=39) in resources.arsc
            fix: Remove/rotate the secret; move to server or secure storage.
-[HIGH    ] (secret) Hardcoded password — passwo****(len=22) in classes.dex
+[HIGH    ] (secret) Hardcoded API key — api_ke****(len=26) in classes.dex
+           fix: Remove/rotate the secret; move to server or secure storage.
+[HIGH    ] (secret) Hardcoded password — passwo****(len=24) in classes.dex
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (signing) Possible Android debug signing certificate — A META-INF certificate block contains the "Android Debug" subject string (heuristic: X.509 not parsed); debug keys are publicly known, so anyone could re-sign a modified build with the same identity
            fix: Re-sign with a private release key and rotate any trust pinned to the debug key.
@@ -76,6 +81,8 @@ SDKs detected (presence only): AppsFlyer, Firebase
            fix: Verify tamper/anti-debug controls in source if the threat model needs them.
 [INFO    ] (network) No certificate pinning — Network config has no pin-set
            fix: Consider pinning for first-party API domains, with a backup pin and expiry.
+[INFO    ] (permission) Combined permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8). Heuristic over declared permissions only; it does not prove misuse -- judge against the app's purpose and runtime grant behaviour.
+           fix: Justify the permission set as a whole, not just each permission.
 [INFO    ] (sdk) SDK present: AppsFlyer — com.appsflyer package prefix (attribution) in classes.dex
            fix: Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.
 [INFO    ] (sdk) SDK present: Firebase — com.google.firebase package prefix (backend/analytics) in classes.dex

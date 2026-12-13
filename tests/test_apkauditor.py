@@ -407,8 +407,7 @@ def test_sarif_structure_and_no_secrets():
     text=_json2.dumps(doc)
     assert 'FAKE1234567890AB' not in text and 'FAKEFAKEFAKE1234' not in text
 
-def test_demo_covers_v13_and_version():
-    assert apkauditor.__version__=='1.3.0'
+def test_demo_covers_v13_features():
     build_demo_apk('/tmp/test-demo.apk')
     m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
     assert {'Possible Android debug signing certificate','v1-only signing',
@@ -416,4 +415,244 @@ def test_demo_covers_v13_and_version():
             'Native libraries present','Frida marker'}<=_names(f)
     assert m['sdks']==['AppsFlyer','Firebase']
     assert m['native_libraries']['abis']==['arm64-v8a','armeabi-v7a']
+    assert all(x['category'] in REMEDIATION and x['fix'] for x in f)
+
+# --- v1.4.0: resources.arsc pools, DEX inventory, permission risk, diff ---
+from apkauditor.resources import (parse_resources_arsc,summarise_resources,
+                                  build_arsc)
+from apkauditor.dex import (scan_text,parse_dex_inventory,summarise_dex,
+                            build_dex)
+from apkauditor.checks import permission_risk
+from apkauditor.diff import compare,format_diff
+
+_FAKE_GOOGLE='AIza'+('FAKE1234567890'*3)[:35]
+
+def test_arsc_utf8_and_utf16_pools():
+    long_string='a'*300  # exercises two-byte UTF-8 length fields
+    data=build_arsc(
+        global_pool=('utf-8',['hello',long_string,
+                              'https://cfg.example.com/x?token=fake-token-1']),
+        package_pools=[('utf-16',['app_name','café',_FAKE_GOOGLE]),
+                       ('utf-8',['string','layout'])],
+        package_name='com.x.y')
+    parsed=parse_resources_arsc(data)
+    assert parsed['valid'] and not parsed['truncated']
+    assert {'hello',long_string,'app_name','café',_FAKE_GOOGLE,
+            'string','layout'}<=set(parsed['strings'])
+    summary=summarise_resources(parsed)
+    assert summary['string_pools']==3
+    assert summary['utf8_pools']==2 and summary['utf16_pools']==1
+    assert summary['strings_extracted']==len(parsed['strings'])
+    assert _FAKE_GOOGLE not in str(summary)  # inventory never leaks strings
+    # decoded pools feed the existing secret/URL patterns, with redaction
+    f,u=scan_text('\n'.join(parsed['strings']),'resources.arsc')
+    assert 'Google API key' in _names(f)
+    assert all(_FAKE_GOOGLE not in x['evidence'] for x in f)
+    assert u and all('fake-token-1' not in x for x in u)
+
+def test_arsc_malformed_and_caps():
+    assert parse_resources_arsc(b'garbage')['valid'] is False
+    assert parse_resources_arsc(b'')['valid'] is False
+    good=build_arsc(global_pool=('utf-8',['one','two']))
+    cut=parse_resources_arsc(good[:len(good)//2])  # truncated table
+    assert cut['truncated'] or cut['warnings']  # degrades, never crashes
+    # hostile string count: clamped to the offset table that fits
+    evil=bytearray(good)
+    struct.pack_into('<I',evil,12+8,10**9)  # pool stringCount field
+    parsed=parse_resources_arsc(bytes(evil))
+    assert parsed['truncated'] is True
+    assert len(parsed['strings'])<=4
+    # hostile chunk size: walk stops with a warning
+    evil2=bytearray(good)
+    struct.pack_into('<I',evil2,12+4,10**9)  # pool chunk size field
+    parsed2=parse_resources_arsc(bytes(evil2))
+    assert parsed2['valid'] is False and parsed2['warnings']
+
+def test_arsc_in_apk_scan_and_no_string_leak():
+    arsc=build_arsc(global_pool=('utf-16',[_FAKE_GOOGLE,'Welcome']))
+    _write_apk('/tmp/test-arsc.apk',{'resources.arsc':arsc})
+    m,f,score,g,urls=audit_apk('/tmp/test-arsc.apk')
+    hits=[x for x in f if x['name']=='Google API key']
+    assert hits and hits[0]['source']=='resources.arsc'
+    assert m['resources']['parsed'] is True
+    assert m['resources']['utf16_pools']==1
+    doc=report.to_json(m,f,score,g,urls)
+    assert _FAKE_GOOGLE not in doc  # extracted strings stay out of reports
+    assert 'resources.arsc:' in report.terminal(m,f,score,g,urls)
+    # no resources.arsc at all: recorded as absent, not an error
+    _write_apk('/tmp/test-noarsc.apk')
+    m2,_,_,_,_=audit_apk('/tmp/test-noarsc.apk')
+    assert m2['resources']=={'present':False}
+
+def test_dex_inventory_packages():
+    dex=build_dex(['Lcom/example/app/MainActivity;',
+                   'Lcom/example/app/Util;',
+                   'Lcom/example/lib/Helper;',
+                   'Lorg/other/Thing;','LFoo;'],
+                  extra_strings=['hello','world'])
+    inv=parse_dex_inventory(dex)
+    assert inv['valid'] and inv['classes']==5 and inv['skipped']==0
+    assert inv['packages']['com.example.app']==2
+    assert inv['packages']['(default)']==1
+    summary=summarise_dex([inv])
+    assert summary['total_classes']==5 and summary['unique_classes']==5
+    assert summary['distinct_packages']==4
+    assert summary['top_packages'][0]=={'package':'com.example.app','classes':2}
+    assert 'class_names' not in str(summary)
+
+def test_dex_inventory_malformed():
+    assert parse_dex_inventory(b'clean strings')['valid'] is False
+    assert parse_dex_inventory(b'')['valid'] is False
+    dex=build_dex(['Lcom/example/A;'])
+    assert parse_dex_inventory(dex[:60])['valid'] is False  # truncated
+    evil=bytearray(dex)
+    struct.pack_into('<I',evil,96,10**9)  # class_defs_size
+    inv=parse_dex_inventory(bytes(evil))
+    assert inv['valid'] is False and 'cap' in inv['reason']
+    evil2=bytearray(dex)
+    struct.pack_into('<I',evil2,40,0x78563412)  # reverse-endian tag
+    assert parse_dex_inventory(bytes(evil2))['valid'] is False
+    # a class_def pointing outside type_ids is skipped, not fatal
+    evil3=bytearray(dex)
+    class_off=struct.unpack_from('<I',dex,100)[0]
+    struct.pack_into('<I',evil3,class_off,9999)
+    inv3=parse_dex_inventory(bytes(evil3))
+    assert inv3['valid'] and inv3['classes']==0 and inv3['skipped']==1
+
+def test_dex_multidex_aggregate_in_apk():
+    _write_apk('/tmp/test-multidex.apk',
+               {'classes2.dex':build_dex(['Lcom/example/B;',
+                                          'Lcom/example/Shared;'])},
+               dex=build_dex(['Lcom/example/A;','Lcom/example/Shared;']))
+    m,f,score,g,urls=audit_apk('/tmp/test-multidex.apk')
+    inv=m['dex_inventory']
+    assert inv['total_classes']==4 and inv['unique_classes']==3
+    assert len(inv['files'])==2 and inv['malformed']==[]
+    assert 'DEX classes: 4 defined (3 unique)' in report.terminal(m,f,score,g,urls)
+    # fake (non-DEX) classes.dex is inventoried as malformed, not a crash
+    _write_apk('/tmp/test-fakedex.apk',dex=b'not really dex')
+    m2,_,_,_,_=audit_apk('/tmp/test-fakedex.apk')
+    assert m2['dex_inventory']['malformed'][0]['name']=='classes.dex'
+
+def test_permission_risk_scoring_and_combos():
+    assert permission_risk([])['score']==0
+    assert permission_risk(['android.permission.INTERNET'])['level']=='none'
+    sms=permission_risk(['android.permission.READ_SMS',
+                         'android.permission.SEND_SMS',
+                         'android.permission.READ_SMS'])  # duplicate ignored
+    assert sms['score']==63 and sms['level']=='high'  # 18+30+15 combo
+    assert sms['combos'] and 'SMS' in sms['explanation']
+    overlay=permission_risk(['android.permission.BIND_ACCESSIBILITY_SERVICE',
+                             'android.permission.SYSTEM_ALERT_WINDOW'])
+    assert overlay['score']==68 and overlay['level']=='very high'
+    everything=permission_risk(list(DANGEROUS))
+    assert everything['score']==100  # capped
+    assert 'does not prove misuse' in everything['disclaimer']
+    single=permission_risk(['android.permission.CAMERA',
+                            'android.permission.INTERNET'])
+    assert single['score']==10 and single['other_permissions']==1
+
+def test_permission_risk_in_audit_and_report():
+    m={'package':'com.x','version_name':'1','min_sdk':24,'target_sdk':34,
+       'permissions':['android.permission.SEND_SMS'],'components':[],
+       'debuggable':False,'allow_backup':False,'cleartext':False,
+       'network_security_config':True}
+    f,score,g=audit(m,[],[])
+    assert score==75  # info finding must not double-count the permission
+    assert m['permission_risk']['score']==30
+    assert 'Combined permission risk: moderate (30/100)' in _names(f)
+    assert 'Permission risk: moderate (30/100)' in report.terminal(m,f,score,g,[])
+
+def _report_dict(perms=(),components=(),findings=(),score=100,**manifest_kw):
+    manifest={'package':'com.x.y','version_name':'1','permissions':list(perms),
+              'components':list(components)}
+    manifest.update(manifest_kw)
+    return {'manifest':manifest,'findings':list(findings),'score':score,
+            'grade':'A','urls':[]}
+
+def test_diff_added_removed_and_regression():
+    old=_report_dict(
+        components=[{'type':'activity','name':'.Main','exported':False}],
+        findings=[{'name':'Old issue','severity':'low','category':'manifest',
+                   'source':'AndroidManifest.xml'},
+                  {'name':'Kept','severity':'low','category':'network',
+                   'source':'AndroidManifest.xml'}],
+        score=90,permission_risk={'score':0})
+    new=_report_dict(
+        perms=['android.permission.SEND_SMS'],
+        components=[{'type':'activity','name':'.Main','exported':True},
+                    {'type':'service','name':'.New','exported':True}],
+        findings=[{'name':'Kept','severity':'high','category':'network',
+                   'source':'AndroidManifest.xml'},
+                  {'name':'AWS access key','severity':'critical',
+                   'category':'secret','source':'classes.dex'}],
+        score=40,permission_risk={'score':30})
+    diff=compare(old,new)
+    assert diff['permissions']['dangerous_added']==['android.permission.SEND_SMS']
+    assert diff['components']['exported_changes'][0]['to'] is True
+    assert diff['components']['added']==['service .New']
+    assert [x['name'] for x in diff['findings']['added']]==['AWS access key']
+    assert [x['name'] for x in diff['findings']['removed']]==['Old issue']
+    assert diff['findings']['severity_changes'][0]['to']=='high'
+    assert diff['score_delta']==-50 and diff['permission_risk']['delta']==30
+    assert diff['regression'] is True and len(diff['regression_reasons'])>=4
+    text=format_diff(diff)
+    assert 'REGRESSION:' in text and 'AWS access key' in text
+
+def test_diff_no_regression_and_legacy_reports():
+    old=_report_dict(findings=[{'name':'X','severity':'high',
+                                'category':'secret','source':'classes.dex'}],
+                     score=50)  # legacy: no permission_risk / dex_inventory
+    new=_report_dict(score=100,permission_risk={'score':0},
+                     dex_inventory={'total_classes':12})
+    diff=compare(old,new)
+    assert diff['regression'] is False and diff['regression_reasons']==[]
+    assert diff['permission_risk']['delta'] is None  # unknown, not guessed
+    assert 'No regression detected.' in format_diff(diff)
+    assert compare(new,new)['regression'] is False
+
+def test_diff_cli_apk_json_and_exit_codes():
+    import contextlib
+    build_demo_apk('/tmp/test-demo.apk')
+    _write_apk('/tmp/test-clean2.apk',{'META-INF/CERT.RSA':b'fake-cert',
+        'META-INF/CERT.SF':b'x','META-INF/MANIFEST.MF':b'x'})
+    with contextlib.redirect_stdout(io.StringIO()):
+        # clean -> demo is a regression; demo -> clean is not
+        assert cli_main(['diff','/tmp/test-clean2.apk','/tmp/test-demo.apk'])==1
+        assert cli_main(['diff','/tmp/test-demo.apk','/tmp/test-clean2.apk'])==0
+        assert cli_main(['diff','/tmp/test-clean2.apk','/tmp/test-demo.apk',
+                         '--no-fail'])==0
+        # JSON report on one side, APK on the other, diff written as JSON
+        assert cli_main(['scan','/tmp/test-clean2.apk',
+                         '--json','/tmp/test-clean2.json'])==0
+        assert cli_main(['diff','/tmp/test-clean2.json','/tmp/test-demo.apk',
+                         '--json','/tmp/test-diff.json'])==1
+        # scan --diff form
+        assert cli_main(['scan','/tmp/test-demo.apk',
+                         '--diff','/tmp/test-clean2.apk'])==1
+        assert cli_main(['scan','/tmp/test-demo.apk','--diff',
+                         '/tmp/test-clean2.apk','--no-fail'])==0
+    doc=_json2.loads(open('/tmp/test-diff.json').read())
+    assert doc['regression'] is True and doc['score_delta']<0
+    assert 'android.permission.SEND_SMS' in doc['permissions']['added']
+
+def test_demo_covers_v14_and_version():
+    assert apkauditor.__version__=='1.4.0'
+    build_demo_apk('/tmp/test-demo.apk')
+    m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
+    hits=[x for x in f if x['name']=='Google API key']
+    assert hits and hits[0]['source']=='resources.arsc'
+    assert m['resources']['parsed'] is True
+    assert m['resources']['utf8_pools']==1 and m['resources']['utf16_pools']==1
+    inv=m['dex_inventory']
+    assert inv['total_classes']==5 and inv['unique_classes']==5
+    assert inv['top_packages'][0]=={'package':'com.demo.vulnerable','classes':3}
+    assert m['permission_risk']['score']==100
+    assert m['permission_risk']['level']=='very high'
+    assert any('token=****' in u for u in urls)
+    assert all('fake-token-value' not in u for u in urls)
+    text=report.terminal(m,f,score,g,urls)
+    assert 'Permission risk: very high (100/100)' in text
+    assert 'DEX classes: 5 defined' in text
+    assert 'resources.arsc:' in text
     assert all(x['category'] in REMEDIATION and x['fix'] for x in f)

@@ -145,7 +145,10 @@ def scan_fixed_material(text,source):
     return findings
 
 def scan_bytes(data,source):
-    text=data.decode('latin-1','ignore')
+    return scan_text(data.decode('latin-1','ignore'),source)
+
+def scan_text(text,source):
+    """Scan already-decoded text (e.g. resources.arsc string pools)."""
     findings=[]; seen=set()
     for name,sev,pat in PATTERNS:
         for m in re.finditer(pat,text):
@@ -163,3 +166,188 @@ def scan_bytes(data,source):
     urls=sorted(set(redact_url(u) for u in URL_RE.findall(text)))
     urls=[u for u in urls if 'schemas.android.com' not in u and 'www.w3.org' not in u][:200]
     return findings,urls
+
+
+# --- DEX class inventory ---------------------------------------------------
+# Structural parse only: header, string_ids, type_ids and class_defs.
+# That yields the defined-class list and package distribution without
+# touching method code (no disassembly, no data flow). All counts and
+# offsets are validated against the actual file size before use, and
+# descriptor strings are length-capped, so a hostile header degrades
+# to {'valid': False, 'reason': ...} instead of a crash/allocation.
+import struct as _struct
+from collections import Counter as _Counter
+
+MAX_DEX_CLASSES=500_000
+MAX_DEX_STRINGS=2_000_000
+MAX_DESCRIPTOR_CHARS=4096
+_DEX_HEADER_SIZE=112
+_NO_INDEX=0xffffffff
+
+def _dex_string(data,off):
+    """Read one DEX string_data_item (uleb128 length + MUTF-8 + NUL).
+
+    Returns the decoded string or None if the offset/length is invalid.
+    MUTF-8 is decoded as UTF-8 with replacement: close enough for type
+    descriptors, which are ASCII in practice.
+    """
+    if off<0 or off>=len(data): return None
+    pos=off; length=0; shift=0
+    for _ in range(5):  # uleb128 is at most 5 bytes in DEX
+        if pos>=len(data): return None
+        byte=data[pos]; pos+=1
+        length|=(byte&0x7f)<<shift; shift+=7
+        if not byte&0x80: break
+    else:
+        return None
+    if length>MAX_DESCRIPTOR_CHARS*2: return None
+    end=data.find(b'\x00',pos,min(len(data),pos+MAX_DESCRIPTOR_CHARS*3+8))
+    if end<0: return None
+    return data[pos:end].decode('utf-8','replace')[:MAX_DESCRIPTOR_CHARS]
+
+def _package_of(descriptor):
+    """'Lcom/example/Foo;' -> 'com.example'; arrays/primitives handled."""
+    d=descriptor
+    while d.startswith('['): d=d[1:]
+    if len(d)>=3 and d[0]=='L' and d.endswith(';'):
+        inner=d[1:-1]
+        return inner.rsplit('/',1)[0].replace('/','.') if '/' in inner else '(default)'
+    return '(primitive)'
+
+def parse_dex_inventory(data,source='classes.dex'):
+    """Inventory defined classes in one DEX file. Never raises.
+
+    On success: counts (strings/types/classes), the class descriptor
+    list (``class_names`` -- callers strip it before reporting), a
+    per-package Counter, and how many class_defs were skipped as
+    malformed. On failure: {'valid': False, 'reason': ...}.
+    """
+    def bad(reason):
+        return {'source':source,'valid':False,'reason':reason,'classes':0,
+                'class_names':[],'packages':_Counter(),'skipped':0}
+    if len(data)<_DEX_HEADER_SIZE or data[:4]!=b'dex\n' or data[7]!=0:
+        return bad('not a DEX file (bad magic)')
+    version=data[4:7].decode('ascii','replace')
+    try:
+        file_size,header_size,endian=_struct.unpack_from('<III',data,32)
+        # header layout: magic(8) checksum(4) signature(20) file_size(4)
+        # header_size(4) endian_tag(4) link_size/off(8) map_off(4)
+        # string_ids size/off, type_ids, proto_ids, field_ids,
+        # method_ids, class_defs, data -- each size/off pair from 56.
+        string_size,string_off=_struct.unpack_from('<II',data,56)
+        type_size,type_off=_struct.unpack_from('<II',data,64)
+        class_size,class_off=_struct.unpack_from('<II',data,96)
+    except _struct.error:
+        return bad('truncated DEX header')
+    if endian==0x78563412:
+        return bad('reverse-endian DEX not supported')
+    if endian!=0x12345678:
+        return bad('bad DEX endian tag')
+    if header_size<_DEX_HEADER_SIZE:
+        return bad('bad DEX header size %d'%header_size)
+    if file_size>len(data):
+        return bad('DEX declares %d bytes, file has %d (truncated)'
+                   %(file_size,len(data)))
+    for label,count,off,item,cap in (
+            ('string_ids',string_size,string_off,4,MAX_DEX_STRINGS),
+            ('type_ids',type_size,type_off,4,MAX_DEX_STRINGS),
+            ('class_defs',class_size,class_off,32,MAX_DEX_CLASSES)):
+        if count>cap:
+            return bad('%s count %d exceeds cap %d'%(label,count,cap))
+        if count and (off<_DEX_HEADER_SIZE or off+count*item>len(data)):
+            return bad('%s table [%d,+%d) out of bounds'%(label,off,count*item))
+    names=[]; packages=_Counter(); skipped=0
+    for i in range(class_size):
+        try:
+            class_idx=_struct.unpack_from('<I',data,class_off+i*32)[0]
+            if class_idx>=type_size: raise ValueError('class_idx')
+            descriptor_idx=_struct.unpack_from(
+                '<I',data,type_off+class_idx*4)[0]
+            if descriptor_idx>=string_size: raise ValueError('descriptor_idx')
+            data_off=_struct.unpack_from(
+                '<I',data,string_off+descriptor_idx*4)[0]
+        except (_struct.error,ValueError):
+            skipped+=1; continue
+        descriptor=_dex_string(data,data_off)
+        if not descriptor:
+            skipped+=1; continue
+        names.append(descriptor)
+        packages[_package_of(descriptor)]+=1
+    return {'source':source,'valid':True,'version':version,
+            'strings':string_size,'types':type_size,
+            'classes':len(names),'class_defs':class_size,
+            'skipped':skipped,'class_names':names,'packages':packages}
+
+def summarise_dex(inventories):
+    """Aggregate parse_dex_inventory results into a report-safe dict.
+
+    Class names are dropped; only counts and the largest packages
+    (top 10, ties broken by name) survive. Package names are as
+    packaged -- obfuscated apps show obfuscated packages, which is
+    itself a useful signal but not interpreted further here.
+    """
+    files=[]; total=0; packages=_Counter(); unique=set(); malformed=[]
+    for inv in inventories:
+        if inv.get('valid'):
+            files.append({'name':inv['source'],'classes':inv['classes'],
+                          'strings':inv.get('strings'),'types':inv.get('types'),
+                          'version':inv.get('version'),
+                          'skipped_class_defs':inv.get('skipped',0)})
+            total+=inv['classes']
+            packages.update(inv.get('packages') or {})
+            unique.update(inv.get('class_names') or [])
+        else:
+            malformed.append({'name':inv['source'],
+                              'reason':inv.get('reason') or 'unparseable'})
+    top=sorted(packages.items(),key=lambda kv:(-kv[1],kv[0]))[:10]
+    return {'files':files,'total_classes':total,
+            'unique_classes':len(unique),
+            'distinct_packages':len(packages),
+            'top_packages':[{'package':p,'classes':n} for p,n in top],
+            'malformed':malformed}
+
+def _uleb128(n):
+    out=b''
+    while True:
+        byte=n&0x7f; n>>=7
+        if n: out+=bytes([byte|0x80])
+        else: return out+bytes([byte])
+
+def build_dex(class_descriptors,extra_strings=()):
+    """Build a minimal synthetic DEX (demo/tests).
+
+    Real header/string_ids/type_ids/class_defs structure with the
+    given defined classes and extra string-pool literals; no method
+    code, checksum/signature zeroed. Enough for the inventory parser
+    and the string scanner, not a runnable DEX.
+    """
+    descriptors=sorted(set(class_descriptors))
+    strings=sorted(set(descriptors)|set(extra_strings))
+    s_index={s:i for i,s in enumerate(strings)}
+    header=_DEX_HEADER_SIZE
+    string_ids_off=header
+    type_ids_off=string_ids_off+4*len(strings)
+    class_defs_off=type_ids_off+4*len(descriptors)
+    data_off=class_defs_off+32*len(descriptors)
+    blob=b''; string_offsets=[]
+    for s in strings:
+        string_offsets.append(data_off+len(blob))
+        blob+=_uleb128(len(s))+s.encode('utf-8')+b'\x00'
+    total=data_off+len(blob)
+    out=bytearray(total)
+    out[0:8]=b'dex\n035\x00'
+    _struct.pack_into('<III',out,32,total,header,0x12345678)
+    _struct.pack_into('<II',out,56,len(strings),string_ids_off)
+    _struct.pack_into('<II',out,64,len(descriptors),type_ids_off)
+    _struct.pack_into('<II',out,96,len(descriptors),class_defs_off)
+    _struct.pack_into('<II',out,104,len(blob),data_off)
+    for i,off in enumerate(string_offsets):
+        _struct.pack_into('<I',out,string_ids_off+i*4,off)
+    for i,d in enumerate(descriptors):
+        _struct.pack_into('<I',out,type_ids_off+i*4,s_index[d])
+        # class_def: class_idx, access_flags(public), superclass NO_INDEX,
+        # interfaces/source/annotations/class_data/static_values = 0/NO_INDEX
+        _struct.pack_into('<IIIIIIII',out,class_defs_off+i*32,
+                          i,0x1,_NO_INDEX,0,_NO_INDEX,0,0,0)
+    out[data_off:]=blob
+    return bytes(out)
