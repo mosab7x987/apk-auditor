@@ -11,6 +11,85 @@ with a built-in AXML parser (no apktool, no Java, no dependencies), scans DEX an
 resources for hardcoded secrets and crypto misuse, and produces a scored report
 with concrete fixes.
 
+Every finding also carries a **confidence** rating —
+`confirmed` (read directly from APK structure), `likely` (strong
+static signal, one human check needed) or `needs-review` (heuristic
+or absence signal) — with the reason and how to verify it, in the
+terminal, JSON, HTML and SARIF reports. Detection quality is
+measured, not asserted: see [BENCHMARKS.md](BENCHMARKS.md) for
+TP/FP/FN/TN, precision and recall on a synthetic corpus, including
+the known false positives and blind spots. Release history:
+[CHANGELOG.md](CHANGELOG.md).
+
+## When to use it — and when not
+
+**Use it when** you want a fast, offline, zero-dependency first pass
+over an APK you are authorized to audit: manifest hardening,
+exported components, dangerous permissions, hardcoded-secret and
+crypto-misuse signals, signing/SDK/native inventory, a CI gate
+(`--fail-on`, SARIF, diff-on-regression), or a triage score with
+concrete fixes before deeper manual review.
+
+**It is not a fit when** you need proof of runtime behaviour,
+decompilation or data-flow analysis, cryptographic signature
+verification, native-code auditing, or a verdict on whether a found
+credential is live. It reads structure and strings only: split,
+encoded or obfuscated secrets and renamed SDKs evade it, and
+public-by-design values are flagged for review. The measured
+consequences are in [BENCHMARKS.md](BENCHMARKS.md); the full list is
+under [Limits](#limits-honest-ones) below. For those needs, pair it
+with a decompiler/dynamic analysis — do not treat a clean report
+as proof an app is safe.
+
+## Quick start
+
+```bash
+git clone https://github.com/mosab7x987/apk-auditor
+cd apk-auditor
+python3 -m apkauditor demo            # synthetic vulnerable APK, offline
+python3 -m apkauditor scan app.apk --html report.html --json report.json
+python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high
+python3 -m apkauditor diff old.apk new.apk          # exit 1 on regression
+python3 -m apkauditor scan new.apk --diff old.json  # APK vs saved JSON report
+python3 -m apkauditor scan app.apk --rules examples/custom-rules.json --fail-on high
+python3 -m apkauditor scan app.apk --config examples/apk-auditor.toml  # CLI flags override
+```
+
+Python 3.10+, standard library only, no network access at runtime.
+
+## CI example
+
+```yaml
+# GitHub Actions
+- uses: actions/checkout@v4
+- uses: actions/setup-python@v5
+  with: {python-version: "3.12"}
+- name: Audit APK (fail on high+, upload SARIF)
+  run: |
+    python3 -m apkauditor scan app.apk \
+      --sarif report.sarif --json report.json --fail-on high
+- uses: github/codeql-action/upload-sarif@v3
+  if: always()
+  with: {sarif_file: report.sarif}
+```
+
+`--fail-on` exits `1` if any finding is at the given severity or
+higher, `0` otherwise, `2` on usage/input errors (corrupt APK,
+invalid config/rules/limits). Resource limits are adjustable per
+run (`--max-apk-bytes`, `--max-entry-bytes`, `--max-total-bytes`,
+`--max-zip-entries`, `--max-strings`) or in the TOML config; see
+[Resource limits](#resource-limits).
+
+## Responsible, authorized use only
+
+Only audit APKs you own or have explicit authorization to test —
+your own apps, in-scope bug-bounty targets, or client engagements.
+Findings are redacted by design; if you discover a real secret,
+rotate it and disclose through the owner's channel. Never test a
+found credential against a third-party system without
+authorization. This tool is defensive: it reports weaknesses so
+they can be fixed, and it contains no exploitation functionality.
+
 ## Report preview
 
 ![APK Auditor report](assets/report.png)
@@ -114,8 +193,15 @@ with concrete fixes.
 - **Endpoint extraction** — URLs found in code and assets, with basic-auth passwords,
   secret query parameters (token/key/password/…), and webhook path secrets redacted
   before they reach any report
-- **Zip-bomb guard** — per-entry (60 MB) and total (256 MB) decompressed-size caps
-  checked before scanning any APK entry
+- **Confidence on every finding** — `confirmed` / `likely` / `needs-review`
+  with a reason and verification step, in terminal/JSON/HTML (filterable)
+  and SARIF; not part of the diff identity key, so old JSON reports still diff
+- **Measured quality** — `benchmarks/` synthetic corpus with known ground
+  truth; [BENCHMARKS.md](BENCHMARKS.md) publishes TP/FP/FN/TN, precision
+  and recall with the known false positives/negatives named
+- **Resource limits** — APK size, per-entry/total decompressed size, zip
+  entry count and string-table caps, adjustable via `--max-*` flags or
+  TOML config (see below); corrupt APKs are clean errors, not tracebacks
 - **Scored reports** — terminal, JSON (with `schema_version`, tool version and
   severity/category summary; diff JSON carries `schema_version` too), and a
   self-contained **interactive HTML** report (inline CSS/JS only, no external
@@ -123,24 +209,6 @@ with concrete fixes.
   score 0–100, grade A–F. Report rendering re-scrubs secret-shaped text as
   defence in depth
 - **Offline demo** — builds a synthetic vulnerable APK and audits it, no network needed
-
-## Quick start
-
-```bash
-git clone https://github.com/mosab7x987/apk-auditor
-cd apk-auditor
-python3 -m apkauditor demo
-python3 -m apkauditor scan app.apk --html report.html --json report.json
-python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high  # CI gate
-python3 -m apkauditor diff old.apk new.apk          # exit 1 on regression
-python3 -m apkauditor scan new.apk --diff old.json  # APK vs saved JSON report
-python3 -m apkauditor scan app.apk --rules examples/custom-rules.json --fail-on high
-python3 -m apkauditor scan app.apk --config examples/apk-auditor.toml  # CLI flags override
-```
-
-`--fail-on` exits `1` if any finding is at the given severity or higher,
-`0` otherwise — suitable as a CI step. `--sarif` can be combined with
-`--json`/`--html`.
 
 ## Sample output
 
@@ -150,6 +218,7 @@ Permissions: 7  Components: 4  URLs: 3
 Score 0/100  Grade F  Findings 46
 By severity: critical 4  high 15  medium 13  low 5  info 9
 By category: code-execution 1  component 4  crypto 6  deep-link 2  dynamic-loading 1  hardening 1  manifest 4  native 2  network 5  permission 7  privacy 1  sdk 2  secret 5  signing 3  webview 2
+By confidence: confirmed 30  likely 8  needs-review 8
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
@@ -158,10 +227,12 @@ DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 
 DEX API references: 7 sensitive reference(s) in 7 method_id(s); code-execution 1, crypto 2, dynamic-loading 1, privacy 1, webview 2 (references, not proof of execution)
 resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set debuggable=false for release builds.
 [CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
            fix: Request only if essential; justify in store listing.
 [CRITICAL] (secret) AWS access key — AKIAFA****(len=20) in classes.dex
+           confidence: likely (string matches a known credential format; liveness and scope are not tested offline)
            fix: Remove/rotate the secret; move to server or secure storage.
 …
 ```
@@ -186,6 +257,57 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 | Signing | unsigned, incomplete v1, v1-only, possible debug certificate, fingerprint |
 | SDKs | Firebase/Facebook/AppsFlyer/Adjust/OneSignal/AdMob/… presence by package prefix |
 | Native | .so ABIs, 32-bit-only, known protection filenames, Frida/Xposed markers |
+
+## Architecture
+
+Stdlib-only Python package (`apkauditor/`), one module per concern,
+no network and no subprocesses at runtime:
+
+| Module | Role |
+|---|---|
+| `manifest.py` | Binary AXML parser (+ text-XML fallback), manifest facts, network-security-config parsing |
+| `dex.py` | Secret/crypto string scanning and redaction; DEX class inventory and method/type API references (structural parse, no code) |
+| `resources.py` | `resources.arsc` string-pool decoding (UTF-8/UTF-16) |
+| `signing.py` | META-INF v1 inventory + fingerprint, APK Signing Block presence |
+| `fingerprint.py` | SDK package-prefix and hardening-marker matching, native-library inventory |
+| `checks.py` | Findings, severity weights, score/grade, permission-risk heuristic |
+| `confidence.py` | `confirmed`/`likely`/`needs-review` classification with reason + verification |
+| `rules.py` / `config.py` | Custom JSON rules and TOML config: strict validation, bounded scanning |
+| `report.py` | Terminal/JSON/HTML/SARIF rendering; secret re-scrub and HTML escaping at render time |
+| `diff.py` | Old-vs-new comparison and regression decision |
+| `cli.py` | Argument parsing, zip reading under resource limits, demo APK builder |
+
+Honest shape of the analysis: the APK is opened as a zip, entries
+are read under the caps below, the manifest/DEX/ARSC structures are
+parsed defensively (hostile counts/offsets degrade to "malformed"
+notes, not crashes), strings are pattern-scanned, and findings are
+scored by fixed severity weights. There is no decompilation, no
+data-flow or reachability analysis, no signature verification and
+no execution of anything in the APK.
+
+## Resource limits
+
+Hostile or accidental zip bombs are bounded by default and every
+limit is adjustable per run (CLI flag wins over TOML config key of
+the same name; effective values are recorded in `manifest.limits`
+in the JSON report):
+
+| Limit | Flag / config key | Default | On exceed |
+|---|---|---:|---|
+| APK file size | `--max-apk-bytes` / `max_apk_bytes` | 1,000,000,000 | reject (exit 2) |
+| One decompressed entry | `--max-entry-bytes` / `max_entry_bytes` | 60,000,000 | entry skipped (manifest: reject) |
+| Total decompressed read | `--max-total-bytes` / `max_total_bytes` | 256,000,000 | further entries skipped |
+| Zip entries | `--max-zip-entries` / `max_zip_entries` | 200,000 | reject (exit 2) |
+| DEX string/type tables + ARSC strings | `--max-strings` / `max_strings` | 2,000,000 | DEX noted malformed / ARSC truncated (reported) |
+
+Decompressed caps are checked from zip headers before reading and
+enforced again while reading in case headers lie. Other internal
+caps (DEX classes/methods, ARSC pools/chars, custom-rule
+file/count/pattern/matches, config file size, URLs kept) are
+documented in the modules that enforce them. Raising a limit is an
+explicit operator decision: a bigger cap means more memory/time on
+untrusted input, and custom-rule regexes have no timeout (see
+Limits).
 
 ## Limits (honest ones)
 
@@ -248,12 +370,6 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
   deltas are skipped rather than guessed.
 - Scores are a triage heuristic (fixed weights per severity), not a risk rating.
 
-## Ethics — authorized use only
-
-Only audit APKs you own or have explicit authorization to test (your own apps,
-bug-bounty scope, client engagements). Findings are redacted by design; rotate
-any real secret you discover.
-
 ## Roadmap
 
 - [x] Signing inventory (v1 files + fingerprint, v2/v3 block presence, debug-cert heuristic)
@@ -263,6 +379,7 @@ any real secret you discover.
 - [ ] Obfuscation / packer detection
 - [x] resources.arsc string-pool scanning, DEX class inventory, permission-risk score, diff mode
 - [x] DEX method/type API references, custom JSON rules, TOML config, JSON `schema_version`, interactive HTML
+- [x] Confidence ratings, benchmark corpus with published precision/recall, configurable resource limits (v1.6.0)
 - [ ] Arabic report template
 
 ## Author

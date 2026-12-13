@@ -8,6 +8,7 @@ present, so a reader can act category by category.
 import html,json,re
 from . import __version__
 from .checks import ORDER,REMEDIATION
+from .confidence import CONFIDENCE_LEVELS,annotate
 from .dex import PATTERNS,redact,redact_url
 
 # Version of the JSON report shape (independent of the tool version);
@@ -35,8 +36,9 @@ def _scrub(text):
 def _safe(findings):
     safe=[]
     for x in findings:
-        y=dict(x)
-        for key in ('name','detail','fix','source','category','type'):
+        y=annotate(dict(x))
+        for key in ('name','detail','fix','source','category','type',
+                    'confidence_reason','verification'):
             if y.get(key) is not None: y[key]=_scrub(y[key])
         safe.append(y)
     return safe
@@ -52,7 +54,11 @@ def _summary(findings):
     for x in findings:
         cat=x.get('category') or x.get('type') or 'manifest'
         by_category[cat]=by_category.get(cat,0)+1
+    by_confidence={c:sum(1 for x in findings
+                          if x.get('confidence')==c)
+                   for c in CONFIDENCE_LEVELS}
     return {'by_severity':by_severity,'by_category':by_category,
+            'by_confidence':by_confidence,
             'remediation':{c:REMEDIATION[c] for c in sorted(by_category) if c in REMEDIATION}}
 
 def terminal(manifest,findings,score,grade,urls):
@@ -61,7 +67,8 @@ def terminal(manifest,findings,score,grade,urls):
            'Permissions: %d  Components: %d  URLs: %d'%(len(manifest['permissions']),len(manifest['components']),len(urls)),
            'Score %d/100  Grade %s  Findings %d'%(score,grade,len(findings)),
            'By severity: '+'  '.join('%s %d'%(s,summary['by_severity'][s]) for s in ORDER if summary['by_severity'][s]),
-           'By category: '+'  '.join('%s %d'%(c,n) for c,n in sorted(summary['by_category'].items()))]
+           'By category: '+'  '.join('%s %d'%(c,n) for c,n in sorted(summary['by_category'].items())),
+           'By confidence: '+'  '.join('%s %d'%(c,summary['by_confidence'][c]) for c in CONFIDENCE_LEVELS if summary['by_confidence'][c])]
     signing=manifest.get('signing')
     if signing is not None:
         certs=(signing.get('v1') or {}).get('cert_blocks') or []
@@ -117,6 +124,8 @@ def terminal(manifest,findings,score,grade,urls):
     for x in findings:
         lines.append('[%-8s] (%s) %s — %s'%(x['severity'].upper(),
                      x.get('category') or x.get('type') or '',x['name'],x['detail']))
+        lines.append('           confidence: %s (%s)'
+                     %(x['confidence'],x['confidence_reason']))
         lines.append('           fix: %s'%x['fix'])
     if summary['remediation']:
         lines.append('Remediation by category:')
@@ -147,14 +156,17 @@ def to_html(manifest,findings,score,grade,urls):
     def row(x):
         cat=x.get('category') or x.get('type') or ''
         search=' '.join(str(x.get(k) or '') for k in
-                        ('severity','name','detail','fix','source')).lower()
-        return ('<tr data-severity="%s" data-category="%s" data-search="%s">'
+                        ('severity','name','detail','fix','source',
+                         'confidence')).lower()
+        return ('<tr data-severity="%s" data-category="%s" '
+                'data-confidence="%s" data-search="%s">'
                 '<td class="%s">%s</td><td>%s</td><td>%s</td><td>%s</td>'
-                '<td>%s</td><td>%s</td></tr>'%(
-            _e(x['severity']),_e(cat),_e(search),
+                '<td>%s</td><td>%s</td><td>%s<br><small>%s</small></td></tr>'%(
+            _e(x['severity']),_e(cat),_e(x['confidence']),_e(search),
             _e(x['severity']),_e(str(x['severity']).upper()),_e(cat),
             _e(x['name']),_e(x['detail']),_e(x.get('source') or ''),
-            _e(x['fix'])))
+            _e(x['fix']),_e(x['confidence']),
+            _e(x['confidence_reason'])))
     rows=''.join(row(x) for x in findings)
     counts=summary['by_severity']
     bars=''.join('<div class="bar"><span>%s</span><div class="track"><div class="fill %s" style="width:%d%%"></div></div><b>%d</b></div>'%(
@@ -166,21 +178,26 @@ def to_html(manifest,findings,score,grade,urls):
                         for s in ORDER if counts[s])
     cat_options=''.join('<option value="%s">%s (%d)</option>'%(_e(c),_e(c),n)
                         for c,n in sorted(summary['by_category'].items()))
+    conf_options=''.join('<option value="%s">%s (%d)</option>'%(
+        _e(c),_e(c),summary['by_confidence'][c])
+        for c in CONFIDENCE_LEVELS if summary['by_confidence'][c])
     script=(
       "<script>(function(){"
       "var sev=document.getElementById('f-severity'),"
       "cat=document.getElementById('f-category'),"
+      "conf=document.getElementById('f-confidence'),"
       "q=document.getElementById('f-search'),"
       "rows=document.querySelectorAll('#findings tbody tr'),"
       "count=document.getElementById('f-count');"
-      "function apply(){var s=sev.value,c=cat.value,"
+      "function apply(){var s=sev.value,c=cat.value,f=conf.value,"
       "needle=q.value.toLowerCase(),shown=0;"
       "rows.forEach(function(r){"
       "var ok=(!s||r.dataset.severity===s)&&(!c||r.dataset.category===c)"
+      "&&(!f||r.dataset.confidence===f)"
       "&&(!needle||r.dataset.search.indexOf(needle)!==-1);"
       "r.style.display=ok?'':'none';if(ok)shown++;});"
       "count.textContent=shown+' of '+rows.length+' findings shown';}"
-      "[sev,cat].forEach(function(el){el.addEventListener('change',apply);});"
+      "[sev,cat,conf].forEach(function(el){el.addEventListener('change',apply);});"
       "q.addEventListener('input',apply);apply();})();</script>")
     return """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -202,9 +219,10 @@ select,input{background:#0b1220;color:#e5e7eb;border:1px solid #374151;border-ra
 <div class="card"><div class="filters">
 <label>Severity<select id="f-severity"><option value="">all</option>%s</select></label>
 <label>Category<select id="f-category"><option value="">all</option>%s</select></label>
+<label>Confidence<select id="f-confidence"><option value="">all</option>%s</select></label>
 <label>Search<input id="f-search" type="search" placeholder="name, detail, source\u2026"></label>
 <span id="f-count"></span></div>
-<table id="findings"><thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Detail</th><th>Source</th><th>Fix</th></tr></thead>
+<table id="findings"><thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Detail</th><th>Source</th><th>Fix</th><th>Confidence</th></tr></thead>
 <tbody>%s</tbody></table></div>
 <div class="card"><h2>Remediation by category</h2><table><tr><th>Category</th><th>Findings</th><th>Guidance</th></tr>%s</table></div>
 <p>Authorized auditing only \u2014 APK Auditor by Musab (Erdem Seven X Hex). Generated offline; this file loads no external resources.</p>
@@ -212,7 +230,7 @@ select,input{background:#0b1220;color:#e5e7eb;border:1px solid #374151;border-ra
         score,_e(grade),_e(_scrub(manifest['package'])),_e(manifest['version_name']),
         _e(manifest['min_sdk']),_e(manifest['target_sdk']),
         len(manifest['permissions']),len(manifest['components']),len(urls),
-        _e(_inventory_line(manifest)),bars,sev_options,cat_options,rows,
+        _e(_inventory_line(manifest)),bars,sev_options,cat_options,conf_options,rows,
         remediation,script)
 
 
@@ -277,14 +295,20 @@ def to_sarif(manifest,findings,score,grade,urls,artifact='app.apk'):
                 'fullDescription':{'text':'%s (%s, severity %s)'%(x['name'],cat,x['severity'])},
                 'help':{'text':x['fix']},
                 'properties':{'category':cat,'severity':x['severity'],
+                    'confidence':x['confidence'],
                     'security-severity':_SARIF_SEVERITY.get(x['severity'],'0.0'),
                     'tags':['security',cat]}}
         results.append({'ruleId':rid,
             'level':_SARIF_LEVEL.get(x['severity'],'note'),
-            'message':{'text':'%s — %s Fix: %s'%(x['name'],x['detail'],x['fix'])},
+            'message':{'text':'%s — %s Fix: %s Confidence: %s (%s) Verify: %s'
+                       %(x['name'],x['detail'],x['fix'],x['confidence'],
+                         x['confidence_reason'],x['verification'])},
             'locations':[{'physicalLocation':{'artifactLocation':
                 {'uri':x.get('source') or artifact}}}],
-            'properties':dict({'severity':x['severity'],'category':cat},
+            'properties':dict({'severity':x['severity'],'category':cat,
+                               'confidence':x['confidence'],
+                               'confidence_reason':x['confidence_reason'],
+                               'verification':x['verification']},
                               **({'rule_id':x['rule_id']}
                                  if x.get('rule_id') else {}))})
     return json.dumps({

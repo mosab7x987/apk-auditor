@@ -3,6 +3,7 @@ Permissions: 7  Components: 4  URLs: 3
 Score 0/100  Grade F  Findings 46
 By severity: critical 4  high 15  medium 13  low 5  info 9
 By category: code-execution 1  component 4  crypto 6  deep-link 2  dynamic-loading 1  hardening 1  manifest 4  native 2  network 5  permission 7  privacy 1  sdk 2  secret 5  signing 3  webview 2
+By confidence: confirmed 30  likely 8  needs-review 8
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
@@ -11,96 +12,142 @@ DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 
 DEX API references: 7 sensitive reference(s) in 7 method_id(s); code-execution 1, crypto 2, dynamic-loading 1, privacy 1, webview 2 (references, not proof of execution)
 resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set debuggable=false for release builds.
 [CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [CRITICAL] (secret) AWS access key — AKIAFA****(len=20) in classes.dex
+           confidence: likely (string matches a known credential format; liveness and scope are not tested offline)
            fix: Remove/rotate the secret; move to server or secure storage.
 [CRITICAL] (secret) Stripe live key — sk_liv****(len=24) in classes.dex
+           confidence: likely (string matches a known credential format; liveness and scope are not tested offline)
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (component) Exported provider without permission — .DataProvider
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set exported=false or guard with a signature permission.
 [HIGH    ] (component) Exported service without permission — .SyncService
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set exported=false or guard with a signature permission.
 [HIGH    ] (crypto) ECB mode — ECB mode in classes.dex
+           confidence: likely (static string/reference signal; reachability and purpose need a source check)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [HIGH    ] (crypto) Hardcoded key material (heuristic) — 001122****(len=32) in classes.dex
+           confidence: needs-review (heuristic match; the string pattern alone cannot prove the weakness)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [HIGH    ] (crypto) Weak DES key spec reference — Ljavax/crypto/spec/DESKeySpec; (type reference in classes.dex, 1 reference(s)): DES/3DES key material types are referenced; DES is brute-forceable and 3DES is deprecated. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Migrate to AES-GCM with a Keystore-backed key.
 [HIGH    ] (network) Cleartext permitted in network config — cleartextTrafficPermitted=true for: *
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Remove cleartextTrafficPermitted or scope it to the minimum legacy domain.
 [HIGH    ] (network) Cleartext traffic allowed — usesCleartextTraffic=true permits HTTP (network security config takes precedence where it sets cleartextTrafficPermitted)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Disable cleartext; use HTTPS everywhere.
 [HIGH    ] (permission) Dangerous permission: ACCESS_FINE_LOCATION — Precise location
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [HIGH    ] (permission) Dangerous permission: READ_CONTACTS — Read contacts
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [HIGH    ] (permission) Dangerous permission: READ_SMS — Read SMS (OTP theft)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [HIGH    ] (permission) Dangerous permission: RECORD_AUDIO — Microphone
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [HIGH    ] (secret) Google API key — AIzaFA****(len=39) in resources.arsc
+           confidence: likely (string matches a known credential format; liveness and scope are not tested offline)
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (secret) Hardcoded API key — api_ke****(len=26) in classes.dex
+           confidence: likely (labelled credential-shaped literal; confirm it is a real, live credential and not a fixture)
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (secret) Hardcoded password — passwo****(len=24) in classes.dex
+           confidence: likely (labelled credential-shaped literal; confirm it is a real, live credential and not a fixture)
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (signing) Possible Android debug signing certificate — A META-INF certificate block contains the "Android Debug" subject string (heuristic: X.509 not parsed); debug keys are publicly known, so anyone could re-sign a modified build with the same identity
+           confidence: needs-review (heuristic match; the string pattern alone cannot prove the weakness)
            fix: Re-sign with a private release key and rotate any trust pinned to the debug key.
 [MEDIUM  ] (code-execution) Command execution API reference — Ljava/lang/Runtime;->exec (method reference in classes.dex, 1 reference(s)): the app can spawn OS processes; dangerous if any argument is attacker-controlled. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Avoid shelling out; if unavoidable, use fixed argument arrays, never a shell string built from input.
 [MEDIUM  ] (component) Exported activity without permission — .MainActivity
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set exported=false or guard with a signature permission.
 [MEDIUM  ] (component) Exported activity without permission — .DeepLinkActivity (exported inferred from intent-filter; targetSdk<31 default)
+           confidence: likely (derived from the platform default for this targetSdk, not an explicit declaration)
            fix: Set exported=false or guard with a signature permission.
 [MEDIUM  ] (crypto) Hardcoded IV material (heuristic) — 012345****(len=16) in classes.dex
+           confidence: needs-review (heuristic match; the string pattern alone cannot prove the weakness)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [MEDIUM  ] (crypto) MD5 digest — MD5 digest in classes.dex
+           confidence: likely (static string/reference signal; reachability and purpose need a source check)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [MEDIUM  ] (deep-link) Browsable custom-scheme deep link — .DeepLinkActivity handles demoapp://open; any app or web page can invoke it with attacker-controlled parameters
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Validate/sanitise all deep-link parameters; prefer verified https app links.
 [MEDIUM  ] (dynamic-loading) Dynamic code loading API reference — Ldalvik/system/DexClassLoader;-><init> (method reference in classes.dex, 1 reference(s)): code can be loaded at runtime, bypassing static review of the shipped DEX. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Load only code you ship and verify (signature/hash) before loading; never load from writable or remote locations.
 [MEDIUM  ] (manifest) Backup allowed — android:allowBackup=true exposes app data via adb backup
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Set allowBackup=false or define backup rules.
 [MEDIUM  ] (manifest) Very old minSdk — minSdkVersion=21 lacks runtime permissions/modern TLS
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Raise minSdk to 23+ if possible.
 [MEDIUM  ] (network) User-installed CAs trusted — trust-anchors includes certificates src="user" outside debug-overrides
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Trust only system CAs in release; keep user CAs inside debug-overrides.
 [MEDIUM  ] (permission) Dangerous permission: CAMERA — Camera
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Request only if essential; justify in store listing.
 [MEDIUM  ] (privacy) Device identifier API reference — Landroid/telephony/TelephonyManager;->getDeviceId (method reference in classes.dex, 1 reference(s)): hardware/subscriber identifiers (IMEI, IMSI, serial, MAC) are persistent and privacy-sensitive. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Use resettable, scoped identifiers (e.g. Android ID / advertising ID with consent) instead of hardware IDs.
 [MEDIUM  ] (webview) WebView JavaScript bridge API reference — Landroid/webkit/WebView;->addJavascriptInterface (method reference in classes.dex, 1 reference(s)): Java objects are exposed to JavaScript in loaded pages; untrusted content can call them. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Expose the smallest possible interface, only to first-party content, and validate every call.
 [LOW     ] (deep-link) Browsable deep link without autoVerify — .DeepLinkActivity handles https://demo.example.com/open; other apps can claim the same link
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Add autoVerify and publish assetlinks.json, or validate link input strictly.
 [LOW     ] (manifest) Outdated targetSdk — targetSdkVersion=30 misses recent platform protections
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Target a recent API level.
 [LOW     ] (network) Debug overrides in network config — debug-overrides present (honoured only on debuggable builds)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Confirm release builds are not debuggable so overrides stay inert.
 [LOW     ] (signing) v1-only signing — Only JAR (v1) signing detected, no v2/v3 APK Signing Block; v1 does not protect the whole APK file
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Enable APK Signature Scheme v2/v3 signing for release builds.
 [LOW     ] (webview) WebView JavaScript enabled API reference — Landroid/webkit/WebView;->setJavaScriptEnabled (method reference in classes.dex, 1 reference(s)): JavaScript execution is toggled on a WebView. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: confirmed (reference present in the DEX method/type tables; reachability and execution are not proven)
            fix: Disable JavaScript unless the content requires it.
 [INFO    ] (crypto) Cipher API reference (algorithm not visible) — Ljavax/crypto/Cipher;->getInstance (method reference in classes.dex, 1 reference(s)): a cipher is obtained somewhere, but the transformation string is an argument and is not in the method table, so its strength cannot be judged here. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           confidence: needs-review (API referenced, but the algorithm argument is not in the DEX tables)
            fix: Confirm the transformation is AES/GCM (not ECB/DES) in source; see the string scan for literal transformations.
 [INFO    ] (hardening) Frida marker — string 'frida-gadget' in classes.dex
+           confidence: needs-review (marker string only; detection code and bundled tooling look identical statically)
            fix: Confirm whether these markers are detection code or bundled tooling; static strings alone cannot tell, so verify in the source/build.
 [INFO    ] (native) Native libraries present — 2 .so file(s), ABIs: arm64-v8a, armeabi-v7a; libraries: libdemo.so (contents not scanned)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Keep native dependencies updated; audit them separately if they handle secrets.
 [INFO    ] (native) No known protection library filename observed — No .so filename matches the known packer/protection list. This does not prove the app lacks protection: it may live in DEX, use renamed libraries, or be enforced server-side
+           confidence: needs-review (absence/aggregate/unverifiable-offline signal; judgement required before acting)
            fix: Verify tamper/anti-debug controls in source if the threat model needs them.
 [INFO    ] (network) No certificate pinning — Network config has no pin-set
+           confidence: needs-review (absence/aggregate/unverifiable-offline signal; judgement required before acting)
            fix: Consider pinning for first-party API domains, with a backup pin and expiry.
 [INFO    ] (permission) Combined permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8). Heuristic over declared permissions only; it does not prove misuse -- judge against the app's purpose and runtime grant behaviour.
+           confidence: needs-review (absence/aggregate/unverifiable-offline signal; judgement required before acting)
            fix: Justify the permission set as a whole, not just each permission.
 [INFO    ] (sdk) SDK present: AppsFlyer — com.appsflyer package prefix (attribution) in classes.dex
+           confidence: confirmed (SDK package prefix present in the APK; presence only, behaviour not observed)
            fix: Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.
 [INFO    ] (sdk) SDK present: Firebase — com.google.firebase package prefix (backend/analytics) in classes.dex
+           confidence: confirmed (SDK package prefix present in the APK; presence only, behaviour not observed)
            fix: Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.
 [INFO    ] (signing) Signing signature present — schemes: v1; v1 cert block META-INF/CERT.RSA sha256:7fdbd238598a80ff… (presence/fingerprint only; X.509 contents and signatures not verified)
+           confidence: confirmed (read directly from the manifest/APK structure)
            fix: Record the fingerprint and compare it across releases to detect re-signing.
 Remediation by category:
   code-execution: Avoid spawning processes from the app; never build shell commands from untrusted input.

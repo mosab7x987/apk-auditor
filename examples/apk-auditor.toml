@@ -8,3 +8,9 @@ html = "report.html"
 sarif = "report.sarif"
 # rules = "custom-rules.json"
 no_fail = false
+# Resource limits (defaults shown; CLI --max-* flags override):
+# max_apk_bytes = 1000000000
+# max_entry_bytes = 60000000
+# max_total_bytes = 256000000
+# max_zip_entries = 200000
+# max_strings = 2000000

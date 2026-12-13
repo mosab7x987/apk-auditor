@@ -69,7 +69,7 @@ def _parse_pool(data,off,size,state):
         state['warnings'].append('string pool at %d has bad stringsStart'%off)
         return info
     for i in range(count):
-        if (len(state['strings'])>=MAX_STRINGS
+        if (len(state['strings'])>=state.get('max_strings',MAX_STRINGS)
                 or state['chars']>=MAX_TOTAL_CHARS):
             info['truncated']=True; state['truncated']=True
             break
@@ -138,7 +138,7 @@ def _walk_chunks(data,off,end,state,depth):
         off+=size
 
 
-def parse_resources_arsc(data):
+def parse_resources_arsc(data,max_strings=None):
     """Extract string-pool strings from resources.arsc bytes.
 
     Returns a dict with the extracted ``strings`` (callers must not put
@@ -147,7 +147,9 @@ def parse_resources_arsc(data):
     per-pool info, and truncation/warning flags. Never raises on
     malformed input.
     """
-    state={'strings':[],'chars':0,'pools':[],'warnings':[],'truncated':False}
+    cap=MAX_STRINGS if max_strings is None else max(0,int(max_strings))
+    state={'strings':[],'chars':0,'pools':[],'warnings':[],'truncated':False,
+           'max_strings':cap}
     result={'valid':False,'strings':state['strings'],'pools':state['pools'],
             'warnings':state['warnings'],'truncated':False}
     if len(data)<12 or _u16(data,0)!=_RES_TABLE:

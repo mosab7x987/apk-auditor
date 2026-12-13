@@ -147,12 +147,31 @@ def scan_fixed_material(text,source):
 def scan_bytes(data,source):
     return scan_text(data.decode('latin-1','ignore'),source)
 
+# Obvious placeholder values in labelled-secret patterns
+# (api_key="your_api_key_here", password="example-...") are
+# documentation, not credentials; flagging them was a measured
+# false positive (see BENCHMARKS.md). Deliberately narrower than
+# _PLACEHOLDER: "test"/"demo" values can be real weak credentials,
+# so they are still reported.
+_PLACEHOLDER_VALUE=re.compile(
+    r'(?i)your[_\-]|example|placeholder|changeme|insert[_\-]|'
+    r'replace[_\-]|todo|xxx+|<[^>]+>|\.\.\.')
+_LABELLED={'Hardcoded password','Hardcoded API key',
+           'Generic high-entropy secret','Bearer token'}
+
+def _is_placeholder_match(name,val):
+    if name not in _LABELLED: return False
+    quoted=re.search(r'["\']([^"\']*)["\']',val)
+    value=quoted.group(1) if quoted else val.split(None,1)[-1]
+    return bool(_PLACEHOLDER_VALUE.search(value))
+
 def scan_text(text,source):
     """Scan already-decoded text (e.g. resources.arsc string pools)."""
     findings=[]; seen=set()
     for name,sev,pat in PATTERNS:
         for m in re.finditer(pat,text):
             val=m.group(0)
+            if _is_placeholder_match(name,val): continue
             key=redact(val)  # one finding per value, labelled match wins
             if key in seen: continue
             seen.add(key)
@@ -214,7 +233,7 @@ def _package_of(descriptor):
         return inner.rsplit('/',1)[0].replace('/','.') if '/' in inner else '(default)'
     return '(primitive)'
 
-def parse_dex_inventory(data,source='classes.dex'):
+def parse_dex_inventory(data,source='classes.dex',max_strings=None):
     """Inventory defined classes in one DEX file. Never raises.
 
     On success: counts (strings/types/classes), the class descriptor
@@ -248,9 +267,10 @@ def parse_dex_inventory(data,source='classes.dex'):
     if file_size>len(data):
         return bad('DEX declares %d bytes, file has %d (truncated)'
                    %(file_size,len(data)))
+    string_cap=MAX_DEX_STRINGS if max_strings is None else max(0,int(max_strings))
     for label,count,off,item,cap in (
-            ('string_ids',string_size,string_off,4,MAX_DEX_STRINGS),
-            ('type_ids',type_size,type_off,4,MAX_DEX_STRINGS),
+            ('string_ids',string_size,string_off,4,string_cap),
+            ('type_ids',type_size,type_off,4,string_cap),
             ('class_defs',class_size,class_off,32,MAX_DEX_CLASSES)):
         if count>cap:
             return bad('%s count %d exceeds cap %d'%(label,count,cap))
@@ -487,7 +507,7 @@ def _table_bounds(data,tables,label,item,cap):
         return '%s table [%d,+%d) out of bounds'%(label,off,count*item)
     return None
 
-def parse_dex_method_refs(data,source='classes.dex'):
+def parse_dex_method_refs(data,source='classes.dex',max_strings=None):
     """Sensitive API references from method_ids/type_ids. Never raises.
 
     Returns counts plus aggregated ``references`` (one per matched
@@ -501,8 +521,9 @@ def parse_dex_method_refs(data,source='classes.dex'):
                 'references':[],'findings':[]}
     tables,reason=_dex_tables(data)
     if tables is None: return bad(reason)
-    for label,item,cap in (('string_ids',4,MAX_DEX_STRINGS),
-                           ('type_ids',4,MAX_DEX_STRINGS),
+    string_cap=MAX_DEX_STRINGS if max_strings is None else max(0,int(max_strings))
+    for label,item,cap in (('string_ids',4,string_cap),
+                           ('type_ids',4,string_cap),
                            ('method_ids',8,MAX_DEX_METHODS)):
         reason=_table_bounds(data,tables,label,item,cap)
         if reason: return bad(reason)

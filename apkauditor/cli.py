@@ -12,10 +12,46 @@ from .fingerprint import inventory_native
 from . import report
 from .diff import compare,format_diff
 
-# Zip-bomb guards: decompressed-size caps checked from ZipInfo.file_size
-# before reading, and enforced again while reading in case headers lie.
-MAX_ENTRY_SIZE=60_000_000
-MAX_TOTAL_SIZE=256_000_000
+# Resource limits (zip-bomb / hostile-APK guards). Decompressed-size
+# caps are checked from ZipInfo.file_size before reading, and enforced
+# again while reading in case headers lie. Every limit is adjustable
+# per run via CLI flags (--max-*) or the TOML config; the module
+# constants below are the defaults. Entries over a cap are skipped
+# (and noted where the report has a place for it), except the APK
+# file size and zip entry count, which reject the file outright --
+# there is no honest partial audit of a file that large/many-entry
+# without the operator raising the limit deliberately.
+MAX_APK_SIZE=1_000_000_000     # APK file size on disk
+MAX_ENTRY_SIZE=60_000_000      # one decompressed zip entry
+MAX_TOTAL_SIZE=256_000_000     # all decompressed entries read
+MAX_ZIP_ENTRIES=200_000        # entries in the zip central directory
+MAX_STRINGS=2_000_000          # DEX string/type table + arsc strings
+LIMIT_KEYS=('max_apk_bytes','max_entry_bytes','max_total_bytes',
+            'max_zip_entries','max_strings')
+_LIMIT_CAPS={'max_apk_bytes':4_294_967_295,'max_entry_bytes':4_294_967_295,
+             'max_total_bytes':4_294_967_295,'max_zip_entries':10_000_000,
+             'max_strings':100_000_000}
+
+def _limit_defaults():
+    # Read at call time so the module constants stay authoritative
+    # (and testable) defaults.
+    return {'max_apk_bytes':MAX_APK_SIZE,'max_entry_bytes':MAX_ENTRY_SIZE,
+            'max_total_bytes':MAX_TOTAL_SIZE,
+            'max_zip_entries':MAX_ZIP_ENTRIES,'max_strings':MAX_STRINGS}
+
+def resolve_limits(limits=None):
+    """Validate/complete a limits dict; raise ValueError if invalid."""
+    out=_limit_defaults()
+    for key,value in (limits or {}).items():
+        if key not in LIMIT_KEYS:
+            raise ValueError('unknown limit %r (allowed: %s)'
+                             %(key,', '.join(LIMIT_KEYS)))
+        if isinstance(value,bool) or not isinstance(value,int) \
+                or not 1<=value<=_LIMIT_CAPS[key]:
+            raise ValueError('%s must be an integer between 1 and %d'
+                             %(key,_LIMIT_CAPS[key]))
+        out[key]=value
+    return out
 
 def _read_capped(z,info,limit):
     """Read one zip entry, returning None if it exceeds limit bytes."""
@@ -25,7 +61,7 @@ def _read_capped(z,info,limit):
     return data if len(data)<=limit else None
 
 
-def _attach_network_config(z,infos,manifest,total):
+def _attach_network_config(z,infos,manifest,total,limits):
     """Resolve and parse the network security config, if the APK has one.
 
     Text manifests name it ('@xml/network_security_config' ->
@@ -50,8 +86,8 @@ def _attach_network_config(z,infos,manifest,total):
     for name in candidates:
         info=by_name.get(name)
         if info is None: continue
-        if info.file_size>MAX_ENTRY_SIZE or total+consumed+info.file_size>MAX_TOTAL_SIZE: continue
-        try: data=_read_capped(z,info,min(MAX_ENTRY_SIZE,MAX_TOTAL_SIZE-total-consumed))
+        if info.file_size>limits['max_entry_bytes'] or total+consumed+info.file_size>limits['max_total_bytes']: continue
+        try: data=_read_capped(z,info,min(limits['max_entry_bytes'],limits['max_total_bytes']-total-consumed))
         except Exception: continue
         if data is None: continue
         consumed+=len(data)
@@ -62,7 +98,7 @@ def _attach_network_config(z,infos,manifest,total):
     return consumed
 
 
-def _collect_signing_and_native(path,z,infos,total):
+def _collect_signing_and_native(path,z,infos,total,limits):
     """Inventory META-INF v1 files, the v2/v3 signing block, and .so files.
 
     META-INF reads obey the same zip-bomb caps as scanned entries (an
@@ -77,8 +113,8 @@ def _collect_signing_and_native(path,z,infos,total):
         upper=name.upper()
         if not upper.endswith(('.MF','.SF','.RSA','.DSA','.EC')): continue
         data=None
-        if info.file_size<=MAX_ENTRY_SIZE and total+consumed+info.file_size<=MAX_TOTAL_SIZE:
-            try: data=_read_capped(z,info,min(MAX_ENTRY_SIZE,MAX_TOTAL_SIZE-total-consumed))
+        if info.file_size<=limits['max_entry_bytes'] and total+consumed+info.file_size<=limits['max_total_bytes']:
+            try: data=_read_capped(z,info,min(limits['max_entry_bytes'],limits['max_total_bytes']-total-consumed))
             except Exception: data=None
             if data is not None: consumed+=len(data)
         entries.append((name,data))
@@ -88,37 +124,47 @@ def _collect_signing_and_native(path,z,infos,total):
     native=inventory_native([(i.filename,i.file_size) for i in infos])
     return signing,native,consumed
 
-def audit_apk(path,custom_rules=None):
+def audit_apk(path,custom_rules=None,limits=None):
+    limits=resolve_limits(limits)
+    size=os.path.getsize(path)
+    if size>limits['max_apk_bytes']:
+        raise ValueError('APK is %d bytes, over the %d-byte limit '
+                         '(raise with --max-apk-bytes)'
+                         %(size,limits['max_apk_bytes']))
     findings=[]; urls=[]; total=0
     with zipfile.ZipFile(path) as z:
         infos=z.infolist()
+        if len(infos)>limits['max_zip_entries']:
+            raise ValueError('APK has %d zip entries, over the %d-entry '
+                             'limit (raise with --max-zip-entries)'
+                             %(len(infos),limits['max_zip_entries']))
         manifest_info=next((i for i in infos if i.filename=='AndroidManifest.xml'),None)
         if manifest_info is None: raise ValueError('APK has no AndroidManifest.xml')
-        manifest_data=_read_capped(z,manifest_info,MAX_ENTRY_SIZE)
-        if manifest_data is None: raise ValueError('AndroidManifest.xml exceeds %d-byte size limit'%MAX_ENTRY_SIZE)
+        manifest_data=_read_capped(z,manifest_info,limits['max_entry_bytes'])
+        if manifest_data is None: raise ValueError('AndroidManifest.xml exceeds %d-byte size limit'%limits['max_entry_bytes'])
         total+=len(manifest_data)
         manifest=parse_manifest(manifest_data)
-        total+=_attach_network_config(z,infos,manifest,total)
-        signing,native,used=_collect_signing_and_native(path,z,infos,total)
+        total+=_attach_network_config(z,infos,manifest,total,limits)
+        signing,native,used=_collect_signing_and_native(path,z,infos,total,limits)
         total+=used
         manifest['signing']=signing; manifest['native_libraries']=native
         dex_inventories=[]; dex_api_results=[]; resources_info={'present':False}
         for info in infos:
             n=info.filename
             if (n.startswith('classes') and n.endswith('.dex')) or n=='resources.arsc' or n.startswith('assets/'):
-                if info.file_size>MAX_ENTRY_SIZE or total+info.file_size>MAX_TOTAL_SIZE:
+                if info.file_size>limits['max_entry_bytes'] or total+info.file_size>limits['max_total_bytes']:
                     if n=='resources.arsc':
                         resources_info={'present':True,'parsed':False,
                             'warnings':['resources.arsc skipped: size cap']}
                     continue
-                try: data=_read_capped(z,info,min(MAX_ENTRY_SIZE,MAX_TOTAL_SIZE-total))
+                try: data=_read_capped(z,info,min(limits['max_entry_bytes'],limits['max_total_bytes']-total))
                 except Exception: continue
                 if data is None: continue
                 total+=len(data)
                 if n.startswith('classes') and n.endswith('.dex'):
-                    inventory=parse_dex_inventory(data,n)
+                    inventory=parse_dex_inventory(data,n,limits['max_strings'])
                     dex_inventories.append(inventory)
-                    api_refs=parse_dex_method_refs(data,n)
+                    api_refs=parse_dex_method_refs(data,n,limits['max_strings'])
                     dex_api_results.append(api_refs)
                     findings+=api_refs['findings']
                     if custom_rules:
@@ -131,7 +177,7 @@ def audit_apk(path,custom_rules=None):
                     # bytes as before for anything outside the pools.
                     # Identical findings from both passes are deduped
                     # below; extracted strings never enter the report.
-                    parsed=parse_resources_arsc(data)
+                    parsed=parse_resources_arsc(data,limits['max_strings'])
                     resources_info=summarise_resources(parsed)
                     if parsed['strings']:
                         joined='\n'.join(parsed['strings'])
@@ -159,6 +205,7 @@ def audit_apk(path,custom_rules=None):
     findings=deduped
     urls=sorted(set(urls))
     all_f,score,grade=audit(manifest,findings,urls)
+    manifest['limits']=limits
     manifest['sdks']=sorted({x['name'].split(': ',1)[1] for x in all_f
                              if x.get('category')=='sdk'})
     if custom_rules is not None:
@@ -236,7 +283,7 @@ def build_demo_apk(path):
         z.writestr('lib/armeabi-v7a/libdemo.so',b'\x7fELF fake native library')
     return path
 
-def _load_for_diff(path,custom_rules=None):
+def _load_for_diff(path,custom_rules=None,limits=None):
     """Load an APK or a JSON report into the report-dict shape diff uses."""
     with open(path,'rb') as fh:
         head=fh.read(4096)
@@ -245,12 +292,12 @@ def _load_for_diff(path,custom_rules=None):
         if not isinstance(doc,dict) or 'manifest' not in doc or 'findings' not in doc:
             raise ValueError('%s is not an APK Auditor JSON report'%path)
         return doc
-    manifest,findings,score,grade,urls=audit_apk(path,custom_rules)
+    manifest,findings,score,grade,urls=audit_apk(path,custom_rules,limits)
     return {'manifest':manifest,'findings':findings,'score':score,
             'grade':grade,'urls':urls}
 
-def _run_diff(old_path,new_report,json_path,no_fail,custom_rules=None):
-    diff=compare(_load_for_diff(old_path,custom_rules),new_report)
+def _run_diff(old_path,new_report,json_path,no_fail,custom_rules=None,limits=None):
+    diff=compare(_load_for_diff(old_path,custom_rules,limits),new_report)
     print(format_diff(diff))
     if json_path:
         open(json_path,'w').write(json.dumps(diff,indent=2,default=str))
@@ -273,13 +320,18 @@ def _resolve_options(a):
                     and not os.path.isabs(value):
                 value=os.path.join(base,value)
             options[key]=value
-    for key in ('json','html','sarif','fail_on','rules','no_fail'):
+    for key in ('json','html','sarif','fail_on','rules','no_fail')+LIMIT_KEYS:
         value=getattr(a,key,None)
         if value is not None: options[key]=value
+    # Validate limits early so a bad value is a clean CLI error.
+    resolve_limits({k:options[k] for k in LIMIT_KEYS if k in options})
     custom_rules=None
     if options.get('rules'):
         custom_rules=load_custom_rules(options['rules'])
     return options,custom_rules
+
+def _options_limits(options):
+    return {k:options[k] for k in LIMIT_KEYS if k in options} or None
 
 def main(argv=None):
     ap=argparse.ArgumentParser(prog='apkauditor',description='Authorized Android APK security auditor')
@@ -304,6 +356,14 @@ def main(argv=None):
             help='exit non-zero if any finding is at this severity or higher '
                  '(critical>high>medium>low>info); for CI gates')
     for p in (s,d,df):
+        for flag,key,helptext in (
+                ('--max-apk-bytes','max_apk_bytes','reject APK files larger than N bytes'),
+                ('--max-entry-bytes','max_entry_bytes','skip zip entries decompressing over N bytes'),
+                ('--max-total-bytes','max_total_bytes','cap total decompressed bytes read'),
+                ('--max-zip-entries','max_zip_entries','reject APKs with more than N zip entries'),
+                ('--max-strings','max_strings','cap DEX string/type tables and resources.arsc strings')):
+            p.add_argument(flag,dest=key,type=int,metavar='N',help=helptext+
+                ' (default %d)'%_limit_defaults()[key])
         p.add_argument('--rules',metavar='RULES.json',
             help='custom detection rules (JSON regex rules over strings/classes)')
         p.add_argument('--config',metavar='CONFIG.toml',
@@ -314,12 +374,20 @@ def main(argv=None):
     except (ValueError,OSError) as exc:
         print('error: %s'%exc,file=sys.stderr)
         return 2
+    limits=_options_limits(options)
+    try:
+        return _dispatch(a,options,custom_rules,limits)
+    except (ValueError,OSError,zipfile.BadZipFile) as exc:
+        print('error: %s'%exc,file=sys.stderr)
+        return 2
+
+def _dispatch(a,options,custom_rules,limits):
     if a.cmd=='diff':
-        return _run_diff(a.old,_load_for_diff(a.new,custom_rules),
+        return _run_diff(a.old,_load_for_diff(a.new,custom_rules,limits),
                          options.get('json'),options.get('no_fail'),
-                         custom_rules)
+                         custom_rules,limits)
     path=a.apk if a.cmd=='scan' else build_demo_apk('/tmp/apkauditor-demo.apk')
-    manifest,findings,score,grade,urls=audit_apk(path,custom_rules)
+    manifest,findings,score,grade,urls=audit_apk(path,custom_rules,limits)
     print(report.terminal(manifest,findings,score,grade,urls))
     if options.get('json'):
         open(options['json'],'w').write(report.to_json(manifest,findings,score,grade,urls))
@@ -335,7 +403,7 @@ def main(argv=None):
     if getattr(a,'diff',None):
         rc=_run_diff(a.diff,{'manifest':manifest,'findings':findings,
                              'score':score,'grade':grade,'urls':urls},
-                     None,options.get('no_fail'),custom_rules)
+                     None,options.get('no_fail'),custom_rules,limits)
         if rc: return rc
     fail_on=options.get('fail_on')
     if fail_on and any(ORDER[x['severity']]<=ORDER[fail_on] for x in findings):

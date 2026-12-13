@@ -10,6 +10,11 @@ flat table of string/boolean keys::
     sarif = "report.sarif"
     rules = "rules.json"
     no_fail = false
+    max_apk_bytes = 1000000000
+    max_entry_bytes = 60000000
+    max_total_bytes = 256000000
+    max_zip_entries = 200000
+    max_strings = 2000000
 
 Validation is strict: unknown keys, wrong types, an unknown
 ``fail_on`` severity and malformed TOML are all errors, never
@@ -30,7 +35,12 @@ from .checks import ORDER
 MAX_CONFIG_BYTES=262_144
 _STRING_KEYS=('json','html','sarif','rules','fail_on')
 _BOOL_KEYS=('no_fail',)
-CONFIG_KEYS=_STRING_KEYS+_BOOL_KEYS
+# Resource-limit keys (positive integers; see cli.LIMIT_DEFAULTS).
+# Upper bounds keep a typo from silently disabling the guards.
+_INT_KEYS={'max_apk_bytes':4_294_967_295,'max_entry_bytes':4_294_967_295,
+           'max_total_bytes':4_294_967_295,'max_zip_entries':10_000_000,
+           'max_strings':100_000_000}
+CONFIG_KEYS=_STRING_KEYS+_BOOL_KEYS+tuple(_INT_KEYS)
 
 def _fail(msg): raise ValueError('config: '+msg)
 
@@ -65,9 +75,11 @@ def _parse_toml_subset(text):
             value=value.split('#',1)[0].strip()
             if value=='true': out[key]=True
             elif value=='false': out[key]=False
+            elif re.fullmatch(r'[0-9][0-9_]*',value):
+                out[key]=int(value.replace('_',''))
             else:
-                _fail('line %d: only string and boolean values are '
-                      'supported'%lineno)
+                _fail('line %d: only string, boolean and integer '
+                      'values are supported'%lineno)
     return out
 
 def parse_config_text(text):
@@ -101,6 +113,13 @@ def parse_config_text(text):
         if not isinstance(doc[key],bool):
             _fail('%s must be true or false'%key)
         config[key]=doc[key]
+    for key,cap in _INT_KEYS.items():
+        if key not in doc: continue
+        value=doc[key]
+        if isinstance(value,bool) or not isinstance(value,int) \
+                or not 1<=value<=cap:
+            _fail('%s must be an integer between 1 and %d'%(key,cap))
+        config[key]=value
     return config
 
 def load_config(path):

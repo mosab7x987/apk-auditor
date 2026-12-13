@@ -4,6 +4,7 @@ Every finding carries a category and a concrete fix; REMEDIATION holds
 the per-category guidance reports print alongside the sorted findings.
 """
 from .fingerprint import fingerprint_sdks
+from .confidence import annotate_all
 DANGEROUS={
  'android.permission.SEND_SMS':('critical','Send SMS (premium-rate fraud risk)'),
  'android.permission.READ_SMS':('high','Read SMS (OTP theft)'),
@@ -375,6 +376,7 @@ def audit(manifest,dex_findings,urls):
                   'fix':d.get('fix') or ('Remove/rotate the secret; move to server or secure storage.' if d['type']=='secret' else REMEDIATION[cat])}
         if d.get('rule_id'): finding['rule_id']=d['rule_id']
         f.append(finding)
+    annotate_all(f)
     f.sort(key=lambda x:(ORDER[x['severity']],x['category'],x['name']))
     score=max(0,100-sum(WEIGHT[x['severity']] for x in f))
     return f,score,grade(score)

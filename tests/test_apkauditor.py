@@ -637,7 +637,7 @@ def test_diff_cli_apk_json_and_exit_codes():
     assert 'android.permission.SEND_SMS' in doc['permissions']['added']
 
 def test_demo_covers_v14_and_version():
-    assert apkauditor.__version__=='1.5.0'
+    assert apkauditor.__version__=='1.6.0'
     build_demo_apk('/tmp/test-demo.apk')
     m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
     hits=[x for x in f if x['name']=='Google API key']
@@ -911,7 +911,7 @@ def test_html_interactive_filters_no_external():
     assert '&quot;&gt;&lt;script&gt;' in page
 
 def test_demo_covers_v15():
-    assert apkauditor.__version__=='1.5.0'
+    assert apkauditor.__version__=='1.6.0'
     build_demo_apk('/tmp/test-demo.apk')
     m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
     assert {'Command execution API reference',

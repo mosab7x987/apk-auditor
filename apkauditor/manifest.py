@@ -38,7 +38,11 @@ def _parse_elements(data):
         return _parse_axml_elements(data)
     except Exception:
         import xml.etree.ElementTree as ET
-        root=ET.fromstring(data); elements=[]
+        try:
+            root=ET.fromstring(data)
+        except ET.ParseError as exc:
+            raise ValueError('not parseable as AXML or XML: %s'%exc)
+        elements=[]
         def walk(el,depth):
             attrs={k.split('}')[-1]:v for k,v in el.attrib.items()}
             if el.text and el.text.strip(): attrs['_text']=el.text.strip()
@@ -110,6 +114,12 @@ def parse_manifest(data):
     mandatory, so its absence there is left as unknown/None, not guessed).
     """
     elements=_parse_elements(data)
+    if not any(name=='manifest' for name,_attrs,_depth in elements):
+        # A truncated/garbage binary manifest parses to zero elements;
+        # auditing that as an empty app would fabricate a clean-ish
+        # report, so reject it instead.
+        raise ValueError('AndroidManifest.xml has no <manifest> element '
+                         '(corrupt or truncated?)')
     info={'package':None,'version_name':None,'version_code':None,'min_sdk':None,
           'target_sdk':None,'permissions':[],'components':[],'debuggable':False,
           'test_only':False,'allow_backup':None,'cleartext':None,
