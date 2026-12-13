@@ -40,6 +40,10 @@ REMEDIATION={
  'sdk':'Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.',
  'native':'Ship 64-bit native libraries, keep them updated, and do not rely on native code alone for secrets or tamper resistance.',
  'hardening':'Confirm whether these markers are detection code or bundled tooling; static strings alone cannot tell, so verify in the source/build.',
+ 'code-execution':'Avoid spawning processes from the app; never build shell commands from untrusted input.',
+ 'dynamic-loading':'Ship all code in the APK, or verify signature/hash before loading anything at runtime; allow-list reflection targets.',
+ 'privacy':'Collect the minimum identifier/location data, prefer resettable scoped IDs, and disclose collection accurately.',
+ 'custom':'Follow the recommendation attached to each custom rule; rules are local policy, not built-in checks.',
 }
 
 def grade(score):
@@ -133,6 +137,9 @@ def _weak_permission(level):
     return str(level or '').split('|')[0].strip().lower() in ('normal','dangerous')
 
 def _category(dex_finding):
+    # Findings that carry their own category (DEX API references,
+    # custom rules) keep it; string-scan findings are mapped here.
+    if dex_finding.get('category'): return dex_finding['category']
     if dex_finding['type'] in ('secret','sdk','hardening'): return dex_finding['type']
     return 'webview' if dex_finding['name'].startswith('WebView') else 'crypto'
 
@@ -330,16 +337,44 @@ def audit(manifest,dex_findings,urls):
     manifest_text=' '.join([c.get('name','') for c in manifest.get('components',[])]
                            +list(manifest.get('permissions',[])))
     dex_findings=list(dex_findings)+fingerprint_sdks(manifest_text,'AndroidManifest.xml')
+    # A method/type-table reference is stronger evidence than the same
+    # name appearing in the string pool (method names and descriptors
+    # are strings too), so suppress the overlapping string-scan
+    # finding for the same source instead of double-counting it.
+    _API_SUPERSEDES={'WebView JavaScript bridge API reference':'WebView JS interface',
+                     'WebView JavaScript enabled API reference':'WebView JS enabled',
+                     'Command execution API reference':'Runtime exec',
+                     'Custom TrustManager type reference':'Trust-all certificates',
+                     'Insecure Random type reference':'Insecure random'}
+    superseded={(_API_SUPERSEDES[d['name']],d['source'])
+                for d in dex_findings
+                if d['type']=='dex-api' and d['name'] in _API_SUPERSEDES}
+    if superseded:
+        dex_findings=[d for d in dex_findings
+                      if not (d['type']=='crypto'
+                              and (d['name'],d['source']) in superseded)]
     seen=set()
     for d in dex_findings:
-        if d['type'] in ('crypto','sdk','hardening') and d['name'] in seen: continue
-        seen.add(d['name'])
+        # String-scan crypto/sdk/hardening signals de-duplicate by name
+        # across files; API references and custom-rule matches keep
+        # one finding per (name, source) so multidex stays visible.
+        if d['type']=='custom':
+            key=(d['name'],d['source'],d.get('evidence'))
+        elif d['type']=='dex-api':
+            key=(d['name'],d['source'])
+        else:
+            key=d['name']
+        if d['type'] in ('crypto','sdk','hardening','dex-api','custom') \
+                and key in seen: continue
+        seen.add(key)
         cat=_category(d)
-        f.append({'name':d['name'],'severity':d['severity'],'type':d['type'],'category':cat,
+        finding={'name':d['name'],'severity':d['severity'],'type':d['type'],'category':cat,
                   'source':d['source'],
-                  'detail':d['evidence'] if d['type'] in ('sdk','hardening')
-                           else '%s in %s'%(d['evidence'],d['source']),
-                  'fix':'Remove/rotate the secret; move to server or secure storage.' if d['type']=='secret' else REMEDIATION[cat]})
+                  'detail':d.get('detail') or (d['evidence'] if d['type'] in ('sdk','hardening')
+                           else '%s in %s'%(d['evidence'],d['source'])),
+                  'fix':d.get('fix') or ('Remove/rotate the secret; move to server or secure storage.' if d['type']=='secret' else REMEDIATION[cat])}
+        if d.get('rule_id'): finding['rule_id']=d['rule_id']
+        f.append(finding)
     f.sort(key=lambda x:(ORDER[x['severity']],x['category'],x['name']))
     score=max(0,100-sum(WEIGHT[x['severity']] for x in f))
     return f,score,grade(score)

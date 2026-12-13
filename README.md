@@ -46,6 +46,29 @@ with concrete fixes.
   class_defs per DEX file (multidex aggregated): defined/unique class counts,
   distinct packages and the largest packages. No method code is read;
   obfuscated package names are reported as packaged
+- **DEX sensitive API references** — structural parse of the method_ids and
+  type_ids tables: command execution (`Runtime.exec`, `ProcessBuilder`),
+  dynamic code loading (`DexClassLoader`…), reflection, weak DES key specs,
+  custom `TrustManager`/`Random` types, WebView JavaScript bridge/file
+  access, device-identifier and location APIs, each categorised with its own
+  fix. A table entry proves the API is *referenced* by the DEX, not that it
+  is reachable or executed, and argument values (e.g. the
+  `Cipher.getInstance` transformation) are not in these tables, so those are
+  info findings, not weakness claims. Where a table reference exists, the
+  overlapping string-pool signal for the same file is suppressed instead of
+  double-counted
+- **Custom rules** — `--rules rules.json`: your own regex rules over strings
+  (`target: "strings"`), defined classes (`"classes"`, descriptor and dotted
+  forms) or `"both"`, each with severity and recommendation, merged into
+  terminal/JSON/HTML/SARIF and the `--fail-on` gate. Strictly validated
+  (unknown keys, duplicate ids, empty-matching patterns rejected), bounded
+  (file/rule/pattern/text/match caps), never executed as code, and matches
+  that look like secrets are redacted. See `examples/custom-rules.json`
+- **TOML config** — `--config apk-auditor.toml` for common options
+  (`fail_on`, `json`, `html`, `sarif`, `rules`, `no_fail`); explicit only
+  (no auto-discovery), strictly validated, CLI flags override it, and
+  relative paths resolve against the config file's directory. See
+  `examples/apk-auditor.toml`
 - **Secret hunting** — 24 patterns in DEX/assets/resources: AWS, Google/Firebase, Stripe, GitHub,
   JWT, private keys, webhooks, DB URIs, hardcoded passwords/API keys (always redacted)
 - **Crypto misuse** — ECB, DES, MD5/SHA-1, trust-all certs, hostname bypass, plus
@@ -84,16 +107,21 @@ with concrete fixes.
   code-scanning ingestion; messages reuse the redacted finding text
 - **Categorised findings** — every finding has a category (permission, manifest,
   component, deep-link, network, secret, crypto, webview, signing, sdk,
-  native, hardening) and its own fix; reports sort by severity and print
-  remediation guidance per category
+  native, hardening, code-execution, dynamic-loading, privacy, custom) and
+  its own fix; reports sort by severity and print remediation guidance per
+  category
 - **WebView risks** — JavaScript interfaces and JS-enabled detection
 - **Endpoint extraction** — URLs found in code and assets, with basic-auth passwords,
   secret query parameters (token/key/password/…), and webhook path secrets redacted
   before they reach any report
 - **Zip-bomb guard** — per-entry (60 MB) and total (256 MB) decompressed-size caps
   checked before scanning any APK entry
-- **Scored reports** — terminal, JSON (with severity/category summary), and dark
-  HTML with severity bars; score 0–100, grade A–F
+- **Scored reports** — terminal, JSON (with `schema_version`, tool version and
+  severity/category summary; diff JSON carries `schema_version` too), and a
+  self-contained **interactive HTML** report (inline CSS/JS only, no external
+  resources, works offline) with severity/category filters and text search;
+  score 0–100, grade A–F. Report rendering re-scrubs secret-shaped text as
+  defence in depth
 - **Offline demo** — builds a synthetic vulnerable APK and audits it, no network needed
 
 ## Quick start
@@ -106,6 +134,8 @@ python3 -m apkauditor scan app.apk --html report.html --json report.json
 python3 -m apkauditor scan app.apk --sarif report.sarif --fail-on high  # CI gate
 python3 -m apkauditor diff old.apk new.apk          # exit 1 on regression
 python3 -m apkauditor scan new.apk --diff old.json  # APK vs saved JSON report
+python3 -m apkauditor scan app.apk --rules examples/custom-rules.json --fail-on high
+python3 -m apkauditor scan app.apk --config examples/apk-auditor.toml  # CLI flags override
 ```
 
 `--fail-on` exits `1` if any finding is at the given severity or higher,
@@ -117,14 +147,15 @@ python3 -m apkauditor scan new.apk --diff old.json  # APK vs saved JSON report
 ```text
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
 Permissions: 7  Components: 4  URLs: 3
-Score 0/100  Grade F  Findings 40
-By severity: critical 4  high 14  medium 10  low 4  info 8
-By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 7  sdk 2  secret 5  signing 3  webview 1
+Score 0/100  Grade F  Findings 46
+By severity: critical 4  high 15  medium 13  low 5  info 9
+By category: code-execution 1  component 4  crypto 6  deep-link 2  dynamic-loading 1  hardening 1  manifest 4  native 2  network 5  permission 7  privacy 1  sdk 2  secret 5  signing 3  webview 2
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
 Permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8).
 DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 3, com.appsflyer 1, com.google.firebase.analytics 1
+DEX API references: 7 sensitive reference(s) in 7 method_id(s); code-execution 1, crypto 2, dynamic-loading 1, privacy 1, webview 2 (references, not proof of execution)
 resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
            fix: Set debuggable=false for release builds.
@@ -146,6 +177,8 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 | Permissions | SEND_SMS, accessibility, device admin, overlay, install packages; combined risk score + combos |
 | Resources | resources.arsc string pools (UTF-8/UTF-16) scanned for secrets/URLs |
 | DEX inventory | defined/unique classes, largest packages, malformed DEX noted |
+| DEX API references | Runtime.exec/ProcessBuilder, DexClassLoader, DES key specs, WebView bridge, device IDs, location (references, not proof of execution) |
+| Custom rules | user JSON regex rules over strings/classes, in reports/SARIF/`--fail-on` |
 | Diff | permissions/components/findings added-removed, regression exit code |
 | Secrets | cloud keys, tokens, JWT, private keys, DB URIs, hardcoded passwords |
 | Crypto | ECB/DES, MD5/SHA-1, fixed key/IV heuristic, trust-all TLS |
@@ -191,8 +224,23 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
   is reported, not hidden. (This also means a numeric `networkSecurityConfig`
   resource id still cannot be resolved by name — see above.)
 - **DEX inventory is structural.** Class counts/packages come from
-  `class_defs`; methods, fields and code are not analysed, and a class that
+  `class_defs`; fields and code are not analysed, and a class that
   is defined but never loaded still counts.
+- **API references are references.** method_ids/type_ids entries show an API
+  is named by the DEX, not that the call is reachable, executed, or fed
+  attacker-controlled data; argument values (cipher/digest algorithms,
+  `Settings.Secure` keys, shell commands) are not in these tables.
+  Reflection, native code and dynamically loaded DEX files can use the same
+  APIs with no entry here, and a referenced-but-dead library class still
+  counts. Table sizes are capped; truncation is reported.
+- **Custom rules are regexes.** They are validated and bounded, but Python
+  `re` has no timeout, so a pathological pattern can still be slow on
+  crafted input — only load rule files you trust. Matches are redacted when
+  they look secret-shaped; a pattern that matches innocuous-looking secret
+  fragments can still surface them, so review rule output before sharing.
+- **Config is explicit.** Nothing is auto-discovered; without `--config`
+  only CLI flags apply. Keys that do not apply to a subcommand (e.g. `html`
+  with `diff`) are ignored for that run.
 - **Permission risk and diff are heuristics.** The risk score sees declared
   permissions, not runtime grants or purpose. Diff identifies findings by
   (category, name, source), so a renamed finding shows as removed+added;
@@ -214,6 +262,7 @@ any real secret you discover.
 - [x] Intent-filter deep-link analysis
 - [ ] Obfuscation / packer detection
 - [x] resources.arsc string-pool scanning, DEX class inventory, permission-risk score, diff mode
+- [x] DEX method/type API references, custom JSON rules, TOML config, JSON `schema_version`, interactive HTML
 - [ ] Arabic report template
 
 ## Author

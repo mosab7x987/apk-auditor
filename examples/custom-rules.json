@@ -1,0 +1,20 @@
+{
+  "rules": [
+    {
+      "id": "internal-endpoint",
+      "pattern": "https?://[a-z0-9.-]*\\.internal\\.example\\.com",
+      "recommendation": "Remove internal endpoints from release builds; use the public API host.",
+      "severity": "medium",
+      "target": "strings",
+      "title": "Internal endpoint referenced"
+    },
+    {
+      "id": "debug-class",
+      "pattern": "(?i)debug|testonly",
+      "recommendation": "Exclude debug/test helper classes from the release APK.",
+      "severity": "low",
+      "target": "classes",
+      "title": "Debug helper class packaged"
+    }
+  ]
+}

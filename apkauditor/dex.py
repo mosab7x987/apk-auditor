@@ -313,21 +313,28 @@ def _uleb128(n):
         if n: out+=bytes([byte|0x80])
         else: return out+bytes([byte])
 
-def build_dex(class_descriptors,extra_strings=()):
+def build_dex(class_descriptors,extra_strings=(),method_refs=()):
     """Build a minimal synthetic DEX (demo/tests).
 
-    Real header/string_ids/type_ids/class_defs structure with the
-    given defined classes and extra string-pool literals; no method
-    code, checksum/signature zeroed. Enough for the inventory parser
-    and the string scanner, not a runnable DEX.
+    Real header/string_ids/type_ids/method_ids/class_defs structure
+    with the given defined classes, extra string-pool literals and
+    method references ((class descriptor, method name) pairs); no
+    method code, checksum/signature zeroed. Enough for the inventory
+    and method-reference parsers and the string scanner, not a
+    runnable DEX.
     """
     descriptors=sorted(set(class_descriptors))
-    strings=sorted(set(descriptors)|set(extra_strings))
+    refs=sorted(set(method_refs))
+    # type_ids covers defined classes plus every referenced class.
+    types=sorted(set(descriptors)|{cls for cls,_name in refs})
+    strings=sorted(set(types)|set(extra_strings)|{name for _cls,name in refs})
     s_index={s:i for i,s in enumerate(strings)}
+    t_index={t:i for i,t in enumerate(types)}
     header=_DEX_HEADER_SIZE
     string_ids_off=header
     type_ids_off=string_ids_off+4*len(strings)
-    class_defs_off=type_ids_off+4*len(descriptors)
+    method_ids_off=type_ids_off+4*len(types)
+    class_defs_off=method_ids_off+8*len(refs)
     data_off=class_defs_off+32*len(descriptors)
     blob=b''; string_offsets=[]
     for s in strings:
@@ -338,16 +345,261 @@ def build_dex(class_descriptors,extra_strings=()):
     out[0:8]=b'dex\n035\x00'
     _struct.pack_into('<III',out,32,total,header,0x12345678)
     _struct.pack_into('<II',out,56,len(strings),string_ids_off)
-    _struct.pack_into('<II',out,64,len(descriptors),type_ids_off)
+    _struct.pack_into('<II',out,64,len(types),type_ids_off)
+    _struct.pack_into('<II',out,88,len(refs),method_ids_off)
     _struct.pack_into('<II',out,96,len(descriptors),class_defs_off)
     _struct.pack_into('<II',out,104,len(blob),data_off)
     for i,off in enumerate(string_offsets):
         _struct.pack_into('<I',out,string_ids_off+i*4,off)
+    for i,t in enumerate(types):
+        _struct.pack_into('<I',out,type_ids_off+i*4,s_index[t])
+    for i,(cls,name) in enumerate(refs):
+        # method_id: class_idx(u16), proto_idx(u16, unused here), name_idx(u32)
+        _struct.pack_into('<HHI',out,method_ids_off+i*8,
+                          t_index[cls],0,s_index[name])
     for i,d in enumerate(descriptors):
-        _struct.pack_into('<I',out,type_ids_off+i*4,s_index[d])
         # class_def: class_idx, access_flags(public), superclass NO_INDEX,
         # interfaces/source/annotations/class_data/static_values = 0/NO_INDEX
         _struct.pack_into('<IIIIIIII',out,class_defs_off+i*32,
-                          i,0x1,_NO_INDEX,0,_NO_INDEX,0,0,0)
+                          t_index[d],0x1,_NO_INDEX,0,_NO_INDEX,0,0,0)
     out[data_off:]=blob
     return bytes(out)
+
+# --- DEX sensitive API references (method_ids / type_ids) ------------------
+# Structural parse of the method_ids table (class_idx -> type_ids ->
+# descriptor, name_idx -> string_ids) plus type_ids presence for a few
+# type-only signals. A table entry proves the DEX *references* the API
+# (some class in this DEX names it); it does NOT prove the call is
+# reachable or executed at runtime, and argument values (e.g. the
+# algorithm string passed to Cipher.getInstance) are not in these
+# tables, so algorithm-dependent rules are reported as info or not at
+# all. Reflection, native code and dynamically loaded DEX files can
+# use these APIs without any entry here. Counts/offsets are validated
+# against the file size and capped exactly like the inventory parser,
+# so a hostile header degrades to {'valid': False, ...}.
+MAX_DEX_METHODS=500_000
+MAX_DEX_TYPES_SCANNED=500_000
+
+# (category, severity, finding name, class descriptors, method names
+#  or None for a type-presence signal, why it matters, fix)
+_API_RULES=[
+ ('code-execution','medium','Command execution API reference',
+  {'Ljava/lang/Runtime;','Ljava/lang/ProcessBuilder;'},
+  {'exec','start'},
+  'the app can spawn OS processes; dangerous if any argument is attacker-controlled',
+  'Avoid shelling out; if unavoidable, use fixed argument arrays, never a shell string built from input.'),
+ ('dynamic-loading','medium','Dynamic code loading API reference',
+  {'Ldalvik/system/DexClassLoader;','Ldalvik/system/PathClassLoader;',
+   'Ldalvik/system/InMemoryDexClassLoader;','Ldalvik/system/BaseDexClassLoader;'},
+  {'<init>','loadClass'},
+  'code can be loaded at runtime, bypassing static review of the shipped DEX',
+  'Load only code you ship and verify (signature/hash) before loading; never load from writable or remote locations.'),
+ ('dynamic-loading','low','Reflection invocation API reference',
+  {'Ljava/lang/reflect/Method;','Ljava/lang/Class;'},
+  {'invoke','forName'},
+  'reflection can reach APIs that static references do not show',
+  'Prefer direct calls; if reflection is required, allow-list the classes/methods it may reach.'),
+ ('crypto','high','Weak DES key spec reference',
+  {'Ljavax/crypto/spec/DESKeySpec;','Ljavax/crypto/spec/DESedeKeySpec;'},
+  None,
+  'DES/3DES key material types are referenced; DES is brute-forceable and 3DES is deprecated',
+  'Migrate to AES-GCM with a Keystore-backed key.'),
+ ('crypto','info','Cipher API reference (algorithm not visible)',
+  {'Ljavax/crypto/Cipher;'}, {'getInstance'},
+  'a cipher is obtained somewhere, but the transformation string is an argument and is not in the method table, so its strength cannot be judged here',
+  'Confirm the transformation is AES/GCM (not ECB/DES) in source; see the string scan for literal transformations.'),
+ ('crypto','info','MessageDigest API reference (algorithm not visible)',
+  {'Ljava/security/MessageDigest;'}, {'getInstance'},
+  'a digest is obtained somewhere, but the algorithm string is an argument and is not in the method table',
+  'Confirm SHA-256+ in source; MD5/SHA-1 literals are flagged by the string scan.'),
+ ('crypto','medium','Custom TrustManager type reference',
+  {'Ljavax/net/ssl/X509TrustManager;'}, None,
+  'a custom X509TrustManager is referenced; a permissive implementation disables TLS certificate verification',
+  'Use the platform trust manager; if customising, fail closed and never accept all certificates.'),
+ ('crypto','low','Insecure Random type reference',
+  {'Ljava/util/Random;'}, None,
+  'java.util.Random is predictable and must not generate keys, tokens or IVs',
+  'Use SecureRandom for anything security-sensitive.'),
+ ('webview','medium','WebView JavaScript bridge API reference',
+  {'Landroid/webkit/WebView;'}, {'addJavascriptInterface'},
+  'Java objects are exposed to JavaScript in loaded pages; untrusted content can call them',
+  'Expose the smallest possible interface, only to first-party content, and validate every call.'),
+ ('webview','low','WebView JavaScript enabled API reference',
+  {'Landroid/webkit/WebView;'}, {'setJavaScriptEnabled'},
+  'JavaScript execution is toggled on a WebView',
+  'Disable JavaScript unless the content requires it.'),
+ ('webview','low','WebView file-access API reference',
+  {'Landroid/webkit/WebView;'},
+  {'setAllowFileAccess','setAllowFileAccessFromFileURLs',
+   'setAllowUniversalAccessFromFileURLs'},
+  'file access from WebView content can expose local files to web content',
+  'Keep file access off unless required, and never combine it with untrusted content.'),
+ ('privacy','medium','Device identifier API reference',
+  {'Landroid/telephony/TelephonyManager;','Landroid/os/Build;',
+   'Ljava/net/NetworkInterface;','Landroid/bluetooth/BluetoothAdapter;'},
+  {'getDeviceId','getImei','getMeid','getSubscriberId','getSimSerialNumber',
+   'getSerial','getHardwareAddress','getAddress'},
+  'hardware/subscriber identifiers (IMEI, IMSI, serial, MAC) are persistent and privacy-sensitive',
+  'Use resettable, scoped identifiers (e.g. Android ID / advertising ID with consent) instead of hardware IDs.'),
+ ('privacy','low','Settings.Secure lookup API reference',
+  {'Landroid/provider/Settings$Secure;'}, {'getString'},
+  'Settings.Secure values are read; this is how ANDROID_ID is obtained, but the key argument is not in the method table',
+  'Confirm which setting is read and that a persistent identifier is really needed.'),
+ ('privacy','medium','Location API reference',
+  {'Landroid/location/LocationManager;'},
+  {'getLastKnownLocation','requestLocationUpdates'},
+  'device location is accessed',
+  'Request location only with a clear purpose, coarse accuracy where possible, and runtime permission.'),
+]
+_API_BY_CLASS={}
+for _rule in _API_RULES:
+    for _cls in _rule[3]:
+        _API_BY_CLASS.setdefault(_cls,[]).append(_rule)
+
+def _dex_tables(data):
+    """Validate the DEX header; return table (size, offset) pairs or a reason."""
+    if len(data)<_DEX_HEADER_SIZE or data[:4]!=b'dex\n' or data[7]!=0:
+        return None,'not a DEX file (bad magic)'
+    try:
+        file_size,header_size,endian=_struct.unpack_from('<III',data,32)
+        tables={}
+        for label,off in (('string_ids',56),('type_ids',64),('proto_ids',72),
+                          ('field_ids',80),('method_ids',88),('class_defs',96)):
+            tables[label]=_struct.unpack_from('<II',data,off)
+    except _struct.error:
+        return None,'truncated DEX header'
+    if endian==0x78563412:
+        return None,'reverse-endian DEX not supported'
+    if endian!=0x12345678:
+        return None,'bad DEX endian tag'
+    if header_size<_DEX_HEADER_SIZE:
+        return None,'bad DEX header size %d'%header_size
+    if file_size>len(data):
+        return None,('DEX declares %d bytes, file has %d (truncated)'
+                     %(file_size,len(data)))
+    return tables,None
+
+def _table_bounds(data,tables,label,item,cap):
+    count,off=tables[label]
+    if count>cap:
+        return '%s count %d exceeds cap %d'%(label,count,cap)
+    if count and (off<_DEX_HEADER_SIZE or off+count*item>len(data)):
+        return '%s table [%d,+%d) out of bounds'%(label,off,count*item)
+    return None
+
+def parse_dex_method_refs(data,source='classes.dex'):
+    """Sensitive API references from method_ids/type_ids. Never raises.
+
+    Returns counts plus aggregated ``references`` (one per matched
+    rule, with example signatures) and ready-made ``findings`` in the
+    dex-finding shape audit() consumes. References are evidence the
+    API is named by this DEX, not proof it runs (see module comment).
+    """
+    def bad(reason):
+        return {'source':source,'valid':False,'reason':reason,'method_ids':0,
+                'types':0,'skipped':0,'truncated':False,
+                'references':[],'findings':[]}
+    tables,reason=_dex_tables(data)
+    if tables is None: return bad(reason)
+    for label,item,cap in (('string_ids',4,MAX_DEX_STRINGS),
+                           ('type_ids',4,MAX_DEX_STRINGS),
+                           ('method_ids',8,MAX_DEX_METHODS)):
+        reason=_table_bounds(data,tables,label,item,cap)
+        if reason: return bad(reason)
+    string_size,string_off=tables['string_ids']
+    type_size,type_off=tables['type_ids']
+    method_size,method_off=tables['method_ids']
+    string_cache={}; type_cache={}
+    def string_at(idx):
+        if idx not in string_cache:
+            if idx>=string_size: string_cache[idx]=None
+            else:
+                off=_struct.unpack_from('<I',data,string_off+idx*4)[0]
+                string_cache[idx]=_dex_string(data,off)
+        return string_cache[idx]
+    def type_at(idx):
+        if idx not in type_cache:
+            if idx>=type_size: type_cache[idx]=None
+            else:
+                descriptor_idx=_struct.unpack_from(
+                    '<I',data,type_off+idx*4)[0]
+                type_cache[idx]=string_at(descriptor_idx)
+        return type_cache[idx]
+    matched={}  # rule name -> aggregate
+    def record(rule,signature,kind):
+        agg=matched.setdefault(rule[2],{'rule':rule,'count':0,
+                                        'signatures':[],'kinds':set()})
+        agg['count']+=1; agg['kinds'].add(kind)
+        if signature not in agg['signatures'] and len(agg['signatures'])<3:
+            agg['signatures'].append(signature)
+    skipped=0
+    for i in range(method_size):
+        try:
+            class_idx,_proto_idx,name_idx=_struct.unpack_from(
+                '<HHI',data,method_off+i*8)
+        except _struct.error:
+            skipped+=1; continue
+        descriptor=type_at(class_idx); name=string_at(name_idx)
+        if not descriptor or not name:
+            skipped+=1; continue
+        for rule in _API_BY_CLASS.get(descriptor,()):
+            if rule[4] is not None and name in rule[4]:
+                record(rule,'%s->%s'%(descriptor,name),'method')
+    truncated=type_size>MAX_DEX_TYPES_SCANNED
+    for i in range(min(type_size,MAX_DEX_TYPES_SCANNED)):
+        descriptor=type_at(i)
+        if not descriptor: continue
+        for rule in _API_BY_CLASS.get(descriptor,()):
+            if rule[4] is None:
+                record(rule,descriptor,'type')
+    references=[]; findings=[]
+    for name in sorted(matched):
+        agg=matched[name]; rule=agg['rule']
+        cat,sev,_n,_classes,_methods,why,fix=rule
+        sigs=', '.join(agg['signatures'])
+        kind=('method/type table reference' if agg['kinds']=={'method','type'}
+              else 'method reference' if agg['kinds']=={'method'}
+              else 'type reference')
+        detail=('%s (%s in %s, %d reference(s)): %s. A table entry shows '
+                'the API is referenced by this DEX, not that it is '
+                'reachable or executed at runtime.'
+                %(sigs,kind,source,agg['count'],why))
+        references.append({'name':name,'category':cat,'severity':sev,
+                           'source':source,'count':agg['count'],
+                           'signatures':agg['signatures'],
+                           'kinds':sorted(agg['kinds'])})
+        findings.append({'type':'dex-api','category':cat,'name':name,
+                         'severity':sev,'source':source,
+                         'evidence':agg['signatures'][0],
+                         'detail':detail,'fix':fix})
+    return {'source':source,'valid':True,'method_ids':method_size,
+            'types':type_size,'skipped':skipped,'truncated':truncated,
+            'references':references,'findings':findings}
+
+def summarise_dex_api_refs(results):
+    """Aggregate parse_dex_method_refs results into a report-safe dict."""
+    files=[]; references=[]; malformed=[]; total_methods=0
+    for res in results:
+        if res.get('valid'):
+            files.append({'name':res['source'],
+                          'method_ids':res['method_ids'],
+                          'types':res['types'],
+                          'skipped_method_ids':res.get('skipped',0),
+                          'types_truncated':bool(res.get('truncated'))})
+            total_methods+=res['method_ids']
+            references+=res['references']
+        else:
+            malformed.append({'name':res['source'],
+                              'reason':res.get('reason') or 'unparseable'})
+    by_category={}
+    for ref in references:
+        by_category[ref['category']]=by_category.get(ref['category'],0)+ref['count']
+    return {'files':files,'total_method_ids':total_methods,
+            'sensitive_references':sum(r['count'] for r in references),
+            'by_category':by_category,'references':references,
+            'malformed':malformed,
+            'disclaimer':'Method/type table references show an API is '
+                         'named by the DEX, not that it is reachable '
+                         'or executed at runtime; arguments (e.g. '
+                         'cipher/digest algorithm strings) are not in '
+                         'these tables.'}

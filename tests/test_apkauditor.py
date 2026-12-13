@@ -637,7 +637,7 @@ def test_diff_cli_apk_json_and_exit_codes():
     assert 'android.permission.SEND_SMS' in doc['permissions']['added']
 
 def test_demo_covers_v14_and_version():
-    assert apkauditor.__version__=='1.4.0'
+    assert apkauditor.__version__=='1.5.0'
     build_demo_apk('/tmp/test-demo.apk')
     m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
     hits=[x for x in f if x['name']=='Google API key']
@@ -656,3 +656,276 @@ def test_demo_covers_v14_and_version():
     assert 'DEX classes: 5 defined' in text
     assert 'resources.arsc:' in text
     assert all(x['category'] in REMEDIATION and x['fix'] for x in f)
+
+# --- v1.5.0: DEX API references, custom rules, TOML config,
+#     schema_version, interactive HTML ---
+from apkauditor.dex import parse_dex_method_refs,summarise_dex_api_refs
+from apkauditor.rules import (parse_custom_rules,load_custom_rules,
+                              scan_custom_rules,scan_custom_rules_classes)
+from apkauditor.config import parse_config_text,load_config,_parse_toml_subset
+
+def test_dex_method_refs_categories():
+    dex=build_dex(['Lcom/example/A;'],method_refs=[
+        ('Ljava/lang/Runtime;','exec'),
+        ('Ldalvik/system/DexClassLoader;','<init>'),
+        ('Landroid/webkit/WebView;','addJavascriptInterface'),
+        ('Landroid/telephony/TelephonyManager;','getImei'),
+        ('Ljavax/crypto/spec/DESKeySpec;','<init>'),
+        ('Ljavax/crypto/Cipher;','getInstance'),
+        ('Lcom/example/A;','onCreate')])
+    res=parse_dex_method_refs(dex)
+    assert res['valid'] and res['method_ids']==7 and res['skipped']==0
+    by_name={r['name']:r for r in res['references']}
+    assert by_name['Command execution API reference']['category']=='code-execution'
+    assert by_name['Dynamic code loading API reference']['category']=='dynamic-loading'
+    assert by_name['WebView JavaScript bridge API reference']['severity']=='medium'
+    assert by_name['Device identifier API reference']['category']=='privacy'
+    assert by_name['Weak DES key spec reference']['severity']=='high'
+    assert by_name['Weak DES key spec reference']['kinds']==['type']
+    # algorithm argument is not in the table: info, not a weakness claim
+    assert by_name['Cipher API reference (algorithm not visible)']['severity']=='info'
+    for f in res['findings']:
+        assert 'not that it is reachable or executed' in f['detail']
+        assert f['category'] in REMEDIATION and f['fix']
+    summary=summarise_dex_api_refs([res])
+    assert summary['sensitive_references']==6
+    assert summary['by_category']['webview']==1
+    assert 'not that it is reachable' in summary['disclaimer']
+
+def test_dex_method_refs_malformed_and_caps():
+    assert parse_dex_method_refs(b'junk')['valid'] is False
+    assert parse_dex_method_refs(b'')['valid'] is False
+    dex=build_dex(['Lcom/example/A;'],
+                  method_refs=[('Ljava/lang/Runtime;','exec')])
+    evil=bytearray(dex)
+    struct.pack_into('<I',evil,88,10**9)  # method_ids_size over cap
+    res=parse_dex_method_refs(bytes(evil))
+    assert res['valid'] is False and 'cap' in res['reason']
+    evil2=bytearray(dex)
+    struct.pack_into('<I',evil2,92,10**9)  # method_ids_off out of bounds
+    assert parse_dex_method_refs(bytes(evil2))['valid'] is False
+    # a method_id pointing outside type_ids is skipped, not fatal
+    evil3=bytearray(dex)
+    method_off=struct.unpack_from('<I',dex,92)[0]
+    struct.pack_into('<H',evil3,method_off,9999)
+    res3=parse_dex_method_refs(bytes(evil3))
+    assert res3['valid'] and res3['skipped']==1 and res3['references']==[]
+    summary=summarise_dex_api_refs([parse_dex_method_refs(b'junk','classes2.dex')])
+    assert summary['malformed'][0]['name']=='classes2.dex'
+
+def test_dex_api_refs_in_apk_supersede_string_signal():
+    dex=build_dex(['Lcom/example/A;'],method_refs=[
+        ('Landroid/webkit/WebView;','addJavascriptInterface'),
+        ('Ljava/lang/ProcessBuilder;','start')])
+    _write_apk('/tmp/test-apirefs.apk',dex=dex)
+    m,f,score,g,urls=audit_apk('/tmp/test-apirefs.apk')
+    names=_names(f)
+    assert 'WebView JavaScript bridge API reference' in names
+    assert 'Command execution API reference' in names
+    # the same names sit in the string pool; do not double-count them
+    assert 'WebView JS interface' not in names
+    assert 'Runtime exec' not in names
+    assert m['dex_api_refs']['sensitive_references']==2
+    assert 'DEX API references: 2 sensitive' in report.terminal(m,f,score,g,urls)
+    assert all(x['category'] in REMEDIATION and x['fix'] for x in f)
+
+def _rule(**kw):
+    base={'id':'my-rule','title':'My rule','pattern':'needle',
+          'severity':'high','recommendation':'Remove the needle.'}
+    base.update(kw); return base
+
+def test_custom_rules_validation():
+    rules=parse_custom_rules({'rules':[_rule()]})
+    assert rules[0]['target']=='strings'  # documented default
+    assert parse_custom_rules([_rule(target='classes')])[0]['target']=='classes'
+    bad=[{'rules':[_rule(extra=1)]},                    # unknown key
+         [_rule(),_rule()],                             # duplicate id
+         [_rule(severity='severe')],                    # bad severity
+         [_rule(pattern='x*')],                         # matches empty
+         [_rule(pattern='([')],                         # bad regex
+         [_rule(pattern='')],                           # empty pattern
+         [_rule(target='manifest')],                    # bad target
+         [_rule(id='Bad ID')],                          # bad id
+         [{k:v for k,v in _rule().items()
+           if k!='recommendation'}],                    # missing fix
+         {'rules':[],'other':1},                        # unknown top key
+         'not-a-list']
+    for doc in bad:
+        try:
+            parse_custom_rules(doc); assert False,doc
+        except ValueError:
+            pass
+
+def test_custom_rules_scan_and_secret_redaction():
+    rules=parse_custom_rules([
+        _rule(id='internal',pattern=r'https://[a-z]+\.internal\.example\.com',
+              severity='medium'),
+        _rule(id='aws-like',pattern=r'AKIA[0-9A-Z]{16}',severity='critical'),
+        _rule(id='labelled',pattern=r'token=[A-Za-z0-9]+',severity='high')])
+    text=('see https://api.internal.example.com/x and '
+          'AKIAFAKE1234567890AB and token=supersecretvalue123')
+    findings=scan_custom_rules(rules,text,'classes.dex')
+    assert len(findings)==3
+    by_id={x['rule_id']:x for x in findings}
+    assert by_id['internal']['evidence']=='https://api.internal.example.com'
+    assert 'FAKE1234567890AB' not in by_id['aws-like']['evidence']
+    assert 'supersecretvalue123' not in by_id['labelled']['detail']
+    assert all(x['category']=='custom' and x['fix'] for x in findings)
+    # class-target rules do not fire on strings and vice versa
+    class_rules=parse_custom_rules([_rule(target='classes',pattern='needle')])
+    assert scan_custom_rules(class_rules,'needle','classes.dex')==[]
+
+def test_custom_rules_classes():
+    rules=parse_custom_rules([
+        _rule(id='debug-class',target='classes',pattern=r'(?i)debug',
+              severity='low'),
+        _rule(id='dotted',target='both',pattern=r'com\.example\.Internal',
+              severity='medium')])
+    findings=scan_custom_rules_classes(
+        rules,['Lcom/example/DebugHelper;','Lcom/example/Internal;',
+               'Lcom/example/Main;'],'classes.dex')
+    assert {x['rule_id'] for x in findings}=={'debug-class','dotted'}
+    assert any(x['evidence']=='com.example.Internal' for x in findings)
+
+def test_custom_rules_in_apk_reports_and_fail_on(tmp_path):
+    rules_path=tmp_path/'rules.json'
+    rules_path.write_text(_json2.dumps({'rules':[
+        _rule(id='clean-marker',pattern='clean strings',severity='critical',
+              recommendation='Remove the marker.')]}))
+    _write_apk(str(tmp_path/'app.apk'))  # dex contains 'clean strings'
+    rules=load_custom_rules(str(rules_path))
+    m,f,score,g,urls=audit_apk(str(tmp_path/'app.apk'),rules)
+    hits=[x for x in f if x.get('rule_id')=='clean-marker']
+    assert len(hits)==1 and hits[0]['severity']=='critical'
+    assert hits[0]['fix']=='Remove the marker.'
+    assert m['custom_rules']=={'rules':1,'matches':1}
+    doc=_json2.loads(report.to_json(m,f,score,g,urls))
+    assert any(x.get('rule_id')=='clean-marker' for x in doc['findings'])
+    sarif=_json2.loads(report.to_sarif(m,f,score,g,urls))
+    results=sarif['runs'][0]['results']
+    assert any(r['properties'].get('rule_id')=='clean-marker' for r in results)
+    assert 'Custom rule clean-marker' in report.to_html(m,f,score,g,urls)
+    import contextlib
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--rules',str(rules_path),
+                         '--fail-on','critical'])==1
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--fail-on','critical'])==0
+
+def test_custom_rules_cli_errors(tmp_path):
+    import contextlib
+    bad=tmp_path/'bad.json'; bad.write_text('{not json')
+    _write_apk(str(tmp_path/'app.apk'))
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--rules',str(bad)])==2
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--rules',str(tmp_path/'missing.json')])==2
+
+def test_config_parse_and_validation():
+    cfg=parse_config_text('fail_on = "high"\njson = "r.json"\nno_fail = true\n')
+    assert cfg=={'fail_on':'high','json':'r.json','no_fail':True}
+    assert parse_config_text('# only a comment\n')=={}
+    # the 3.10 fallback parser accepts the same flat subset
+    assert _parse_toml_subset("html = 'r.html' # comment\n")=={'html':'r.html'}
+    bad=['unknown_key = "x"\n',                 # unknown key
+         'fail_on = "severe"\n',                # bad severity
+         'no_fail = "yes"\n',                   # wrong type
+         'json = 42\n',                         # wrong type
+         'json = ""\n',                         # empty path
+         '[section]\njson = "r.json"\n',        # tables not allowed
+         'json = "a"\njson = "b"\n',            # duplicate key
+         'this is not toml\n']                  # malformed
+    for text in bad:
+        try:
+            parse_config_text(text); assert False,text
+        except ValueError:
+            pass
+    try:
+        _parse_toml_subset('[section]\n'); assert False
+    except ValueError:
+        pass
+
+def test_config_cli_precedence_and_relative_paths(tmp_path):
+    import contextlib
+    _write_apk(str(tmp_path/'app.apk'),{'META-INF/CERT.RSA':b'fake-cert',
+        'META-INF/CERT.SF':b'x','META-INF/MANIFEST.MF':b'x'})
+    (tmp_path/'rules.json').write_text(_json2.dumps({'rules':[
+        _rule(id='marker',pattern='clean strings',severity='critical')]}))
+    config=tmp_path/'apk-auditor.toml'
+    # fail_on=info trips on the info findings; json/rules are relative
+    # to the config file, not the working directory.
+    config.write_text('fail_on = "info"\njson = "report.json"\n'
+                      'rules = "rules.json"\n')
+    assert load_config(str(config))['fail_on']=='info'
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--config',str(config)])==1
+        # CLI --fail-on overrides the config value
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--config',str(config),
+                         '--fail-on','critical'])==1  # custom rule is critical
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--fail-on','critical'])==0
+    doc=_json2.loads((tmp_path/'report.json').read_text())
+    assert any(x.get('rule_id')=='marker' for x in doc['findings'])
+    # invalid config is a clean error, exit 2
+    config.write_text('nope = "x"\n')
+    with contextlib.redirect_stdout(io.StringIO()), \
+            contextlib.redirect_stderr(io.StringIO()):
+        assert cli_main(['scan',str(tmp_path/'app.apk'),
+                         '--config',str(config)])==2
+
+def test_json_schema_version():
+    m={'package':'com.x','version_name':'1','min_sdk':24,'target_sdk':34,
+       'permissions':[],'components':[]}
+    doc=_json2.loads(report.to_json(m,[],100,'A',[]))
+    assert doc['schema_version']==report.SCHEMA_VERSION=='1.0'
+    assert doc['tool']=={'name':'APK Auditor','version':apkauditor.__version__}
+    diff=compare(_report_dict(),_report_dict())
+    assert diff['schema_version']=='1.0'
+
+def test_html_interactive_filters_no_external():
+    payload='"><script>alert(1)</script>'
+    m={'package':payload,'version_name':'1','min_sdk':24,'target_sdk':34,
+       'permissions':[],'components':[]}
+    findings=[
+        {'name':payload,'severity':'high','category':'secret',
+         'detail':'key AKIAFAKE1234567890AB','fix':'rotate',
+         'source':'classes.dex'},
+        {'name':'Plain','severity':'low','category':'network',
+         'detail':'d','fix':'f','source':'AndroidManifest.xml'}]
+    page=report.to_html(m,findings,50,'D',[])
+    for marker in ('id="f-severity"','id="f-category"','id="f-search"',
+                   'id="f-count"','data-severity="high"',
+                   'data-category="network"','data-search='):
+        assert marker in page,marker
+    # self-contained: no external resources of any kind
+    for marker in ('<link','src=','@import','url(','href='):
+        assert marker not in page,marker
+    # escaped everywhere, including attributes; secret scrubbed
+    assert '<script>alert' not in page
+    assert 'AKIAFAKE1234567890AB' not in page
+    assert '&quot;&gt;&lt;script&gt;' in page
+
+def test_demo_covers_v15():
+    assert apkauditor.__version__=='1.5.0'
+    build_demo_apk('/tmp/test-demo.apk')
+    m,f,score,g,urls=audit_apk('/tmp/test-demo.apk')
+    assert {'Command execution API reference',
+            'Dynamic code loading API reference',
+            'WebView JavaScript bridge API reference',
+            'Device identifier API reference',
+            'Weak DES key spec reference'}<=_names(f)
+    assert 'WebView JS interface' not in _names(f)  # superseded, not doubled
+    assert m['dex_api_refs']['sensitive_references']==7
+    assert m['dex_api_refs']['total_method_ids']==7
+    assert all(x['category'] in REMEDIATION and x['fix'] for x in f)
+    doc=_json2.loads(report.to_json(m,f,score,g,urls))
+    assert doc['schema_version']=='1.0'
+    assert doc['manifest']['dex_api_refs']['sensitive_references']==7
+    page=report.to_html(m,f,score,g,urls)
+    assert 'id="f-search"' in page and 'FAKE1234567890AB' not in page
+    assert 'DEX API references: 7 sensitive' in report.terminal(m,f,score,g,urls)

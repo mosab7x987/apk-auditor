@@ -1,0 +1,10 @@
+# Example APK Auditor config. Use explicitly:
+#   python3 -m apkauditor scan app.apk --config examples/apk-auditor.toml
+# Command-line flags override these values. Relative paths resolve
+# against this file's directory. Only the keys below are allowed.
+fail_on = "high"
+json = "report.json"
+html = "report.html"
+sarif = "report.sarif"
+# rules = "custom-rules.json"
+no_fail = false

@@ -18,6 +18,7 @@ combined permission-risk score. The CLI exits non-zero on regression
 unless --no-fail is given, so diff can gate a release pipeline.
 """
 from .checks import DANGEROUS,ORDER
+from .report import SCHEMA_VERSION
 
 
 def _manifest(report): return report.get('manifest') or {}
@@ -109,6 +110,7 @@ def compare(old,new):
         inv=m.get('dex_inventory') or {}
         return inv.get('total_classes')
     return {
+        'schema_version':SCHEMA_VERSION,
         'old':{'package':om.get('package'),'version_name':om.get('version_name'),
                'score':old_score,'grade':old.get('grade')},
         'new':{'package':nm.get('package'),'version_name':nm.get('version_name'),

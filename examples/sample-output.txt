@@ -1,13 +1,14 @@
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
 Permissions: 7  Components: 4  URLs: 3
-Score 0/100  Grade F  Findings 40
-By severity: critical 4  high 14  medium 10  low 4  info 8
-By category: component 4  crypto 4  deep-link 2  hardening 1  manifest 4  native 2  network 5  permission 7  sdk 2  secret 5  signing 3  webview 1
+Score 0/100  Grade F  Findings 46
+By severity: critical 4  high 15  medium 13  low 5  info 9
+By category: code-execution 1  component 4  crypto 6  deep-link 2  dynamic-loading 1  hardening 1  manifest 4  native 2  network 5  permission 7  privacy 1  sdk 2  secret 5  signing 3  webview 2
 Signing: v1  sha256:7fdbd238598a80ff…
 Native libraries: 2 (ABIs: arm64-v8a, armeabi-v7a)
 SDKs detected (presence only): AppsFlyer, Firebase
 Permission risk: very high (100/100) — 6 dangerous permission(s): SEND_SMS (+30), ACCESS_FINE_LOCATION (+18), READ_CONTACTS (+18), READ_SMS (+18) and 2 more. Combination bonus: read + send SMS (intercept and reply to messages/OTPs) (+15); camera + microphone (full audio/video capture) (+12); precise location + microphone (whereabouts plus ambient audio) (+12); contacts + SMS (social graph plus message content) (+10); contacts + send SMS (message the whole address book) (+10); precise location + contacts (+8).
 DEX classes: 5 defined (5 unique) in 3 package(s); largest: com.demo.vulnerable 3, com.appsflyer 1, com.google.firebase.analytics 1
+DEX API references: 7 sensitive reference(s) in 7 method_id(s); code-execution 1, crypto 2, dynamic-loading 1, privacy 1, webview 2 (references, not proof of execution)
 resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
            fix: Set debuggable=false for release builds.
@@ -25,6 +26,8 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [HIGH    ] (crypto) Hardcoded key material (heuristic) — 001122****(len=32) in classes.dex
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+[HIGH    ] (crypto) Weak DES key spec reference — Ljavax/crypto/spec/DESKeySpec; (type reference in classes.dex, 1 reference(s)): DES/3DES key material types are referenced; DES is brute-forceable and 3DES is deprecated. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Migrate to AES-GCM with a Keystore-backed key.
 [HIGH    ] (network) Cleartext permitted in network config — cleartextTrafficPermitted=true for: *
            fix: Remove cleartextTrafficPermitted or scope it to the minimum legacy domain.
 [HIGH    ] (network) Cleartext traffic allowed — usesCleartextTraffic=true permits HTTP (network security config takes precedence where it sets cleartextTrafficPermitted)
@@ -45,6 +48,8 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
            fix: Remove/rotate the secret; move to server or secure storage.
 [HIGH    ] (signing) Possible Android debug signing certificate — A META-INF certificate block contains the "Android Debug" subject string (heuristic: X.509 not parsed); debug keys are publicly known, so anyone could re-sign a modified build with the same identity
            fix: Re-sign with a private release key and rotate any trust pinned to the debug key.
+[MEDIUM  ] (code-execution) Command execution API reference — Ljava/lang/Runtime;->exec (method reference in classes.dex, 1 reference(s)): the app can spawn OS processes; dangerous if any argument is attacker-controlled. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Avoid shelling out; if unavoidable, use fixed argument arrays, never a shell string built from input.
 [MEDIUM  ] (component) Exported activity without permission — .MainActivity
            fix: Set exported=false or guard with a signature permission.
 [MEDIUM  ] (component) Exported activity without permission — .DeepLinkActivity (exported inferred from intent-filter; targetSdk<31 default)
@@ -55,6 +60,8 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
            fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
 [MEDIUM  ] (deep-link) Browsable custom-scheme deep link — .DeepLinkActivity handles demoapp://open; any app or web page can invoke it with attacker-controlled parameters
            fix: Validate/sanitise all deep-link parameters; prefer verified https app links.
+[MEDIUM  ] (dynamic-loading) Dynamic code loading API reference — Ldalvik/system/DexClassLoader;-><init> (method reference in classes.dex, 1 reference(s)): code can be loaded at runtime, bypassing static review of the shipped DEX. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Load only code you ship and verify (signature/hash) before loading; never load from writable or remote locations.
 [MEDIUM  ] (manifest) Backup allowed — android:allowBackup=true exposes app data via adb backup
            fix: Set allowBackup=false or define backup rules.
 [MEDIUM  ] (manifest) Very old minSdk — minSdkVersion=21 lacks runtime permissions/modern TLS
@@ -63,8 +70,10 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
            fix: Trust only system CAs in release; keep user CAs inside debug-overrides.
 [MEDIUM  ] (permission) Dangerous permission: CAMERA — Camera
            fix: Request only if essential; justify in store listing.
-[MEDIUM  ] (webview) WebView JS interface — WebView JS interface in classes.dex
-           fix: Disable JavaScript unless required, never expose addJavascriptInterface to untrusted content, and validate loaded URLs.
+[MEDIUM  ] (privacy) Device identifier API reference — Landroid/telephony/TelephonyManager;->getDeviceId (method reference in classes.dex, 1 reference(s)): hardware/subscriber identifiers (IMEI, IMSI, serial, MAC) are persistent and privacy-sensitive. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Use resettable, scoped identifiers (e.g. Android ID / advertising ID with consent) instead of hardware IDs.
+[MEDIUM  ] (webview) WebView JavaScript bridge API reference — Landroid/webkit/WebView;->addJavascriptInterface (method reference in classes.dex, 1 reference(s)): Java objects are exposed to JavaScript in loaded pages; untrusted content can call them. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Expose the smallest possible interface, only to first-party content, and validate every call.
 [LOW     ] (deep-link) Browsable deep link without autoVerify — .DeepLinkActivity handles https://demo.example.com/open; other apps can claim the same link
            fix: Add autoVerify and publish assetlinks.json, or validate link input strictly.
 [LOW     ] (manifest) Outdated targetSdk — targetSdkVersion=30 misses recent platform protections
@@ -73,6 +82,10 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
            fix: Confirm release builds are not debuggable so overrides stay inert.
 [LOW     ] (signing) v1-only signing — Only JAR (v1) signing detected, no v2/v3 APK Signing Block; v1 does not protect the whole APK file
            fix: Enable APK Signature Scheme v2/v3 signing for release builds.
+[LOW     ] (webview) WebView JavaScript enabled API reference — Landroid/webkit/WebView;->setJavaScriptEnabled (method reference in classes.dex, 1 reference(s)): JavaScript execution is toggled on a WebView. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Disable JavaScript unless the content requires it.
+[INFO    ] (crypto) Cipher API reference (algorithm not visible) — Ljavax/crypto/Cipher;->getInstance (method reference in classes.dex, 1 reference(s)): a cipher is obtained somewhere, but the transformation string is an argument and is not in the method table, so its strength cannot be judged here. A table entry shows the API is referenced by this DEX, not that it is reachable or executed at runtime.
+           fix: Confirm the transformation is AES/GCM (not ECB/DES) in source; see the string scan for literal transformations.
 [INFO    ] (hardening) Frida marker — string 'frida-gadget' in classes.dex
            fix: Confirm whether these markers are detection code or bundled tooling; static strings alone cannot tell, so verify in the source/build.
 [INFO    ] (native) Native libraries present — 2 .so file(s), ABIs: arm64-v8a, armeabi-v7a; libraries: libdemo.so (contents not scanned)
@@ -90,14 +103,17 @@ resources.arsc: 5 string(s) from 2 pool(s) (1 UTF-8, 1 UTF-16)
 [INFO    ] (signing) Signing signature present — schemes: v1; v1 cert block META-INF/CERT.RSA sha256:7fdbd238598a80ff… (presence/fingerprint only; X.509 contents and signatures not verified)
            fix: Record the fingerprint and compare it across releases to detect re-signing.
 Remediation by category:
+  code-execution: Avoid spawning processes from the app; never build shell commands from untrusted input.
   component: Set android:exported=false unless other apps must call the component; otherwise guard it with a signature-level permission.
   crypto: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
   deep-link: Prefer verified https app links (autoVerify + assetlinks.json); treat every deep-link parameter as untrusted input.
+  dynamic-loading: Ship all code in the APK, or verify signature/hash before loading anything at runtime; allow-list reflection targets.
   hardening: Confirm whether these markers are detection code or bundled tooling; static strings alone cannot tell, so verify in the source/build.
   manifest: Harden the application element: no debuggable/testOnly in release, backups off or rule-scoped, cleartext off.
   native: Ship 64-bit native libraries, keep them updated, and do not rely on native code alone for secrets or tamper resistance.
   network: Ship a network security config that forbids cleartext, trusts only system CAs in release, and pins certificates where feasible.
   permission: Drop permissions the app does not strictly need; request the rest at runtime with a clear rationale.
+  privacy: Collect the minimum identifier/location data, prefer resettable scoped IDs, and disclose collection accurately.
   sdk: Review each bundled SDK: confirm it is needed, check its data collection and privacy disclosures, and keep it updated.
   secret: Remove and rotate the secret; fetch credentials from a server or use the Android Keystore, never ship them in the APK.
   signing: Sign releases with a private release key (never the Android debug key), prefer v2/v3 signing, and record the certificate fingerprint to detect unexpected re-signing.

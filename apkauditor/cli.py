@@ -1,6 +1,10 @@
 import argparse,io,json,os,sys,zipfile
 from .manifest import parse_manifest,build_axml,parse_network_security_config
-from .dex import scan_bytes,scan_text,parse_dex_inventory,summarise_dex,build_dex
+from .dex import (scan_bytes,scan_text,parse_dex_inventory,summarise_dex,
+                  build_dex,parse_dex_method_refs,summarise_dex_api_refs)
+from .rules import (load_custom_rules,scan_custom_rules,
+                    scan_custom_rules_classes)
+from .config import load_config
 from .resources import parse_resources_arsc,summarise_resources,build_arsc
 from .checks import audit,ORDER
 from .signing import inspect_v1,inspect_signing_block,summarise
@@ -84,7 +88,7 @@ def _collect_signing_and_native(path,z,infos,total):
     native=inventory_native([(i.filename,i.file_size) for i in infos])
     return signing,native,consumed
 
-def audit_apk(path):
+def audit_apk(path,custom_rules=None):
     findings=[]; urls=[]; total=0
     with zipfile.ZipFile(path) as z:
         infos=z.infolist()
@@ -98,7 +102,7 @@ def audit_apk(path):
         signing,native,used=_collect_signing_and_native(path,z,infos,total)
         total+=used
         manifest['signing']=signing; manifest['native_libraries']=native
-        dex_inventories=[]; resources_info={'present':False}
+        dex_inventories=[]; dex_api_results=[]; resources_info={'present':False}
         for info in infos:
             n=info.filename
             if (n.startswith('classes') and n.endswith('.dex')) or n=='resources.arsc' or n.startswith('assets/'):
@@ -112,7 +116,15 @@ def audit_apk(path):
                 if data is None: continue
                 total+=len(data)
                 if n.startswith('classes') and n.endswith('.dex'):
-                    dex_inventories.append(parse_dex_inventory(data,n))
+                    inventory=parse_dex_inventory(data,n)
+                    dex_inventories.append(inventory)
+                    api_refs=parse_dex_method_refs(data,n)
+                    dex_api_results.append(api_refs)
+                    findings+=api_refs['findings']
+                    if custom_rules:
+                        hits=scan_custom_rules_classes(
+                            custom_rules,inventory.get('class_names') or [],n)
+                        findings+=hits
                 if n=='resources.arsc':
                     # Decoded string pools first (UTF-16 values are
                     # invisible to the raw byte scan), then the raw
@@ -122,10 +134,19 @@ def audit_apk(path):
                     parsed=parse_resources_arsc(data)
                     resources_info=summarise_resources(parsed)
                     if parsed['strings']:
-                        f,u=scan_text('\n'.join(parsed['strings']),n)
+                        joined='\n'.join(parsed['strings'])
+                        f,u=scan_text(joined,n)
                         findings+=f; urls+=u
+                        if custom_rules:
+                            hits=scan_custom_rules(custom_rules,joined,n)
+                            findings+=hits
                 f,u=scan_bytes(data,n); findings+=f; urls+=u
+                if custom_rules:
+                    hits=scan_custom_rules(
+                        custom_rules,data.decode('latin-1','ignore'),n)
+                    findings+=hits
         manifest['dex_inventory']=summarise_dex(dex_inventories)
+        manifest['dex_api_refs']=summarise_dex_api_refs(dex_api_results)
         manifest['resources']=resources_info
     # One finding per (type,name,evidence,source): the resources.arsc
     # decoded+raw passes and duplicated multidex strings would
@@ -140,6 +161,10 @@ def audit_apk(path):
     all_f,score,grade=audit(manifest,findings,urls)
     manifest['sdks']=sorted({x['name'].split(': ',1)[1] for x in all_f
                              if x.get('category')=='sdk'})
+    if custom_rules is not None:
+        manifest['custom_rules']={
+            'rules':len(custom_rules),
+            'matches':sum(1 for x in all_f if x.get('type')=='custom')}
     return manifest,all_f,score,grade,urls
 
 def build_demo_apk(path):
@@ -172,11 +197,19 @@ def build_demo_apk(path):
          'Lcom/appsflyer/AppsFlyerLib;'],
         extra_strings=[fake_aws,fake_stripe,
          'api_key="fakefakefake1234"','password="fake-password"',
-         'AES/ECB/PKCS5Padding','"MD5"','addJavascriptInterface',
+         'AES/ECB/PKCS5Padding','"MD5"',
          'https://api.demo.example.com/v1/users',
          'http://insecure.demo.example.com/login',
          'aes_key="00112233445566778899aabbccddeeff"',
-         'iv="0123456789abcdef"','frida-gadget'])
+         'iv="0123456789abcdef"','frida-gadget'],
+        # Sensitive API references in the method_ids/type_ids tables.
+        method_refs=[('Ljava/lang/Runtime;','exec'),
+         ('Ldalvik/system/DexClassLoader;','<init>'),
+         ('Landroid/webkit/WebView;','addJavascriptInterface'),
+         ('Landroid/webkit/WebView;','setJavaScriptEnabled'),
+         ('Landroid/telephony/TelephonyManager;','getDeviceId'),
+         ('Ljavax/crypto/spec/DESKeySpec;','<init>'),
+         ('Ljavax/crypto/Cipher;','getInstance')])
     # resources.arsc with a UTF-8 global pool and a UTF-16 package pool;
     # the fake Google API key lives in the UTF-16 pool, where a raw
     # byte scan cannot see it -- only string-pool decoding finds it.
@@ -203,7 +236,7 @@ def build_demo_apk(path):
         z.writestr('lib/armeabi-v7a/libdemo.so',b'\x7fELF fake native library')
     return path
 
-def _load_for_diff(path):
+def _load_for_diff(path,custom_rules=None):
     """Load an APK or a JSON report into the report-dict shape diff uses."""
     with open(path,'rb') as fh:
         head=fh.read(4096)
@@ -212,17 +245,41 @@ def _load_for_diff(path):
         if not isinstance(doc,dict) or 'manifest' not in doc or 'findings' not in doc:
             raise ValueError('%s is not an APK Auditor JSON report'%path)
         return doc
-    manifest,findings,score,grade,urls=audit_apk(path)
+    manifest,findings,score,grade,urls=audit_apk(path,custom_rules)
     return {'manifest':manifest,'findings':findings,'score':score,
             'grade':grade,'urls':urls}
 
-def _run_diff(old_path,new_report,json_path,no_fail):
-    diff=compare(_load_for_diff(old_path),new_report)
+def _run_diff(old_path,new_report,json_path,no_fail,custom_rules=None):
+    diff=compare(_load_for_diff(old_path,custom_rules),new_report)
     print(format_diff(diff))
     if json_path:
         open(json_path,'w').write(json.dumps(diff,indent=2,default=str))
         print('JSON:',json_path)
     return 1 if diff['regression'] and not no_fail else 0
+
+def _resolve_options(a):
+    """Merge --config values under explicit CLI flags; load rules.
+
+    Returns (options, custom_rules). Config path values resolve
+    relative to the config file's directory; CLI paths are used as
+    given. Raises ValueError/OSError with a user-facing message.
+    """
+    options={}
+    if getattr(a,'config',None):
+        config=load_config(a.config)
+        base=os.path.dirname(os.path.abspath(a.config))
+        for key,value in config.items():
+            if key in ('json','html','sarif','rules') \
+                    and not os.path.isabs(value):
+                value=os.path.join(base,value)
+            options[key]=value
+    for key in ('json','html','sarif','fail_on','rules','no_fail'):
+        value=getattr(a,key,None)
+        if value is not None: options[key]=value
+    custom_rules=None
+    if options.get('rules'):
+        custom_rules=load_custom_rules(options['rules'])
+    return options,custom_rules
 
 def main(argv=None):
     ap=argparse.ArgumentParser(prog='apkauditor',description='Authorized Android APK security auditor')
@@ -231,7 +288,7 @@ def main(argv=None):
     s.add_argument('--diff',metavar='OLD',
         help='compare against an older APK or JSON report; exit non-zero '
              'on regression (see diff subcommand)')
-    s.add_argument('--no-fail',action='store_true',
+    s.add_argument('--no-fail',action='store_true',default=None,
         help='with --diff: always exit 0, even on regression')
     d=sub.add_parser('demo')
     df=sub.add_parser('diff',help='compare two APKs and/or JSON reports (old new); '
@@ -239,32 +296,50 @@ def main(argv=None):
         'permission, newly exported component, or higher permission risk')
     df.add_argument('old'); df.add_argument('new')
     df.add_argument('--json'); df.add_argument('--no-fail',action='store_true',
-        help='always exit 0, even on regression')
+        default=None,help='always exit 0, even on regression')
     for p in (s,d):
         p.add_argument('--json'); p.add_argument('--html')
         p.add_argument('--sarif',help='write SARIF 2.1.0 results to this path')
         p.add_argument('--fail-on',choices=list(ORDER),metavar='SEVERITY',
             help='exit non-zero if any finding is at this severity or higher '
                  '(critical>high>medium>low>info); for CI gates')
+    for p in (s,d,df):
+        p.add_argument('--rules',metavar='RULES.json',
+            help='custom detection rules (JSON regex rules over strings/classes)')
+        p.add_argument('--config',metavar='CONFIG.toml',
+            help='TOML config for common options; CLI flags override it')
     a=ap.parse_args(argv)
+    try:
+        options,custom_rules=_resolve_options(a)
+    except (ValueError,OSError) as exc:
+        print('error: %s'%exc,file=sys.stderr)
+        return 2
     if a.cmd=='diff':
-        return _run_diff(a.old,_load_for_diff(a.new),a.json,a.no_fail)
+        return _run_diff(a.old,_load_for_diff(a.new,custom_rules),
+                         options.get('json'),options.get('no_fail'),
+                         custom_rules)
     path=a.apk if a.cmd=='scan' else build_demo_apk('/tmp/apkauditor-demo.apk')
-    manifest,findings,score,grade,urls=audit_apk(path)
+    manifest,findings,score,grade,urls=audit_apk(path,custom_rules)
     print(report.terminal(manifest,findings,score,grade,urls))
-    if a.json: open(a.json,'w').write(report.to_json(manifest,findings,score,grade,urls)); print('JSON:',a.json)
-    if a.html: open(a.html,'w').write(report.to_html(manifest,findings,score,grade,urls)); print('HTML:',a.html)
-    if a.sarif:
-        open(a.sarif,'w').write(report.to_sarif(manifest,findings,score,grade,urls,
-                                                artifact=os.path.basename(path)))
-        print('SARIF:',a.sarif)
+    if options.get('json'):
+        open(options['json'],'w').write(report.to_json(manifest,findings,score,grade,urls))
+        print('JSON:',options['json'])
+    if options.get('html'):
+        open(options['html'],'w').write(report.to_html(manifest,findings,score,grade,urls))
+        print('HTML:',options['html'])
+    if options.get('sarif'):
+        open(options['sarif'],'w').write(report.to_sarif(
+            manifest,findings,score,grade,urls,
+            artifact=os.path.basename(path)))
+        print('SARIF:',options['sarif'])
     if getattr(a,'diff',None):
         rc=_run_diff(a.diff,{'manifest':manifest,'findings':findings,
                              'score':score,'grade':grade,'urls':urls},
-                     None,a.no_fail)
+                     None,options.get('no_fail'),custom_rules)
         if rc: return rc
-    if a.fail_on and any(ORDER[x['severity']]<=ORDER[a.fail_on] for x in findings):
-        print('FAIL: findings at or above %s severity'%a.fail_on)
+    fail_on=options.get('fail_on')
+    if fail_on and any(ORDER[x['severity']]<=ORDER[fail_on] for x in findings):
+        print('FAIL: findings at or above %s severity'%fail_on)
         return 1
     return 0
 if __name__=='__main__': sys.exit(main())
