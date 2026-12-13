@@ -1,5 +1,5 @@
 """DEX/resource string scanning: secrets, endpoints, crypto misuse."""
-import re
+import base64,binascii,re
 from urllib.parse import urlsplit,urlunsplit
 
 PATTERNS=[
@@ -88,19 +88,75 @@ def redact_url(url):
     fragment=mask_qs(p.fragment) if '=' in p.fragment else p.fragment
     return urlunsplit((p.scheme,netloc,'/'.join(segs),query,fragment))
 
+
+# --- Fixed key / IV material in DEX strings (heuristic) -------------------
+# DEX string pools hold literals and identifiers as separate strings, so
+# source-level syntax (SecretKeySpec("...")) rarely survives compilation.
+# What can be seen honestly is: (a) a label that names key/IV material
+# next to a literal of a plausible key/IV length, and (b) a small set of
+# well-known constant IV/key strings. This cannot prove the value reaches
+# a cipher (no data-flow analysis), and split/encoded/obfuscated material
+# evades it. Unlabelled hex/base64 is deliberately NOT flagged: hashes,
+# ids and test vectors look identical and would flood the report.
+_KNOWN_CONSTANTS={
+ '0123456789abcdef','1234567890abcdef','abcdef0123456789','fedcba9876543210',
+ '0000000000000000','1111111111111111','0123456789abcde','initializationvector',
+ 'mysecretkey12345','secretkey1234567','1234567890123456','abcdefghijklmnop'}
+_PLACEHOLDER=re.compile(r'(?i)example|placeholder|changeme|your[_\-]|xxx|test|demo|sample|insert|replace|todo|\.\.\.')
+_KEY_LABEL=r'(?:aes|des|secret|encryption|encrypt|cipher|private|master|hmac)?[_\-]?(?:key|secret)'
+_IV_LABEL=r'(?:aes|cipher)?[_\-]?(?:iv|initialization[_\-]?vector|init[_\-]?vector)'
+_LITERAL=r'["\']?([A-Za-z0-9+/=_\-]{8,88})["\']?'
+
+def _plausible_material(val,kind):
+    """True if val's length/encoding fits a key (16/24/32B) or IV (8/16B)."""
+    if _PLACEHOLDER.search(val): return False
+    sizes=(16,24,32) if kind=='key' else (8,16)
+    if re.fullmatch(r'[0-9a-fA-F]+',val) and len(val)%2==0:
+        return len(val)//2 in sizes
+    if len(val) in sizes and re.fullmatch(r'[\x21-\x7e]+',val):
+        return True
+    try:  # base64 that decodes to exactly a key/IV size
+        return len(base64.b64decode(val,validate=True)) in sizes and len(val)>=12
+    except (binascii.Error,ValueError):
+        return False
+
+def scan_fixed_material(text,source):
+    """Heuristic fixed key/IV findings; evidence is always redacted."""
+    findings=[]; seen=set()
+    def add(name,sev,val):
+        key=redact(val)  # one finding per value, labelled match wins
+        if key in seen: return
+        seen.add(key)
+        findings.append({'type':'crypto','severity':sev,'name':name,
+            'source':source,'evidence':redact(val)})
+    for kind,label in (('key',_KEY_LABEL),('iv',_IV_LABEL)):
+        pat=(r'(?i)\b%s(?:[_\-]?(?:bytes|value|material))?["\']?\s*[:=]\s*%s'
+             %(label,_LITERAL))
+        for m in re.finditer(pat,text):
+            if _plausible_material(m.group(1),kind):
+                add('Hardcoded %s material (heuristic)'%('key' if kind=='key' else 'IV'),
+                    'high' if kind=='key' else 'medium',m.group(1))
+    # Known constant strings standing alone in the string pool. Boundaries
+    # are non-alphanumeric so longer strings merely containing them pass.
+    for const in _KNOWN_CONSTANTS:
+        if re.search(r'(?<![A-Za-z0-9])%s(?![A-Za-z0-9])'%re.escape(const),text):
+            add('Known constant key/IV string (heuristic)','medium',const)
+    return findings
+
 def scan_bytes(data,source):
     text=data.decode('latin-1','ignore')
     findings=[]; seen=set()
     for name,sev,pat in PATTERNS:
         for m in re.finditer(pat,text):
             val=m.group(0)
-            key=(name,redact(val))
+            key=redact(val)  # one finding per value, labelled match wins
             if key in seen: continue
             seen.add(key)
             findings.append({'type':'secret','name':name,'severity':sev,'source':source,'evidence':redact(val)})
     for name,sev,pat in CRYPTO:
         if re.search(pat,text):
             findings.append({'type':'crypto','name':name,'severity':sev,'source':source,'evidence':name})
+    findings+=scan_fixed_material(text,source)
     urls=sorted(set(redact_url(u) for u in URL_RE.findall(text)))
     urls=[u for u in urls if 'schemas.android.com' not in u and 'www.w3.org' not in u][:200]
     return findings,urls

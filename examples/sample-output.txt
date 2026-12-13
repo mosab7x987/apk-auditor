@@ -1,25 +1,74 @@
 APK Auditor — com.demo.vulnerable v2.1 (minSdk 21 / targetSdk 30)
-Permissions: 7  Components: 3  URLs: 2
-Score 0/100  Grade F  Findings 22
-[CRITICAL] Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
-[CRITICAL] Debuggable build — android:debuggable=true in release
-[CRITICAL] AWS access key — AKIAFA****(len=20) in classes.dex
-[CRITICAL] Stripe live key — sk_liv****(len=24) in classes.dex
-[HIGH    ] Dangerous permission: READ_SMS — Read SMS (OTP theft)
-[HIGH    ] Dangerous permission: ACCESS_FINE_LOCATION — Precise location
-[HIGH    ] Dangerous permission: RECORD_AUDIO — Microphone
-[HIGH    ] Dangerous permission: READ_CONTACTS — Read contacts
-[HIGH    ] Cleartext traffic allowed — usesCleartextTraffic=true permits HTTP
-[HIGH    ] Exported provider without permission — .DataProvider
-[HIGH    ] Exported service without permission — .SyncService
-[HIGH    ] Hardcoded password — passwo****(len=22) in classes.dex
-[HIGH    ] Hardcoded API key — api_ke****(len=27) in classes.dex
-[HIGH    ] ECB mode — ECB mode in classes.dex
-[MEDIUM  ] Dangerous permission: CAMERA — Camera
-[MEDIUM  ] Backup allowed — android:allowBackup=true exposes app data via adb backup
-[MEDIUM  ] Very old minSdk — minSdkVersion=21 lacks runtime permissions/modern TLS
-[MEDIUM  ] Exported activity without permission — .MainActivity
-[MEDIUM  ] MD5 digest — MD5 digest in classes.dex
-[MEDIUM  ] WebView JS interface — WebView JS interface in classes.dex
-[LOW     ] No network security config — No networkSecurityConfig (no pinning/custom trust)
-[LOW     ] Outdated targetSdk — targetSdkVersion=30 misses recent platform protections
+Permissions: 7  Components: 4  URLs: 2
+Score 0/100  Grade F  Findings 30
+By severity: critical 4  high 12  medium 10  low 3  info 1
+By category: component 4  crypto 4  deep-link 2  manifest 4  network 5  permission 6  secret 4  webview 1
+[CRITICAL] (manifest) Debuggable build — android:debuggable=true in release
+           fix: Set debuggable=false for release builds.
+[CRITICAL] (permission) Dangerous permission: SEND_SMS — Send SMS (premium-rate fraud risk)
+           fix: Request only if essential; justify in store listing.
+[CRITICAL] (secret) AWS access key — AKIAFA****(len=20) in classes.dex
+           fix: Remove/rotate the secret; move to server or secure storage.
+[CRITICAL] (secret) Stripe live key — sk_liv****(len=24) in classes.dex
+           fix: Remove/rotate the secret; move to server or secure storage.
+[HIGH    ] (component) Exported provider without permission — .DataProvider
+           fix: Set exported=false or guard with a signature permission.
+[HIGH    ] (component) Exported service without permission — .SyncService
+           fix: Set exported=false or guard with a signature permission.
+[HIGH    ] (crypto) ECB mode — ECB mode in classes.dex
+           fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+[HIGH    ] (crypto) Hardcoded key material (heuristic) — 001122****(len=32) in classes.dex
+           fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+[HIGH    ] (network) Cleartext permitted in network config — cleartextTrafficPermitted=true for: *
+           fix: Remove cleartextTrafficPermitted or scope it to the minimum legacy domain.
+[HIGH    ] (network) Cleartext traffic allowed — usesCleartextTraffic=true permits HTTP (network security config takes precedence where it sets cleartextTrafficPermitted)
+           fix: Disable cleartext; use HTTPS everywhere.
+[HIGH    ] (permission) Dangerous permission: ACCESS_FINE_LOCATION — Precise location
+           fix: Request only if essential; justify in store listing.
+[HIGH    ] (permission) Dangerous permission: READ_CONTACTS — Read contacts
+           fix: Request only if essential; justify in store listing.
+[HIGH    ] (permission) Dangerous permission: READ_SMS — Read SMS (OTP theft)
+           fix: Request only if essential; justify in store listing.
+[HIGH    ] (permission) Dangerous permission: RECORD_AUDIO — Microphone
+           fix: Request only if essential; justify in store listing.
+[HIGH    ] (secret) Hardcoded API key — api_ke****(len=27) in classes.dex
+           fix: Remove/rotate the secret; move to server or secure storage.
+[HIGH    ] (secret) Hardcoded password — passwo****(len=22) in classes.dex
+           fix: Remove/rotate the secret; move to server or secure storage.
+[MEDIUM  ] (component) Exported activity without permission — .MainActivity
+           fix: Set exported=false or guard with a signature permission.
+[MEDIUM  ] (component) Exported activity without permission — .DeepLinkActivity (exported inferred from intent-filter; targetSdk<31 default)
+           fix: Set exported=false or guard with a signature permission.
+[MEDIUM  ] (crypto) Hardcoded IV material (heuristic) — 012345****(len=16) in classes.dex
+           fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+[MEDIUM  ] (crypto) MD5 digest — MD5 digest in classes.dex
+           fix: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+[MEDIUM  ] (deep-link) Browsable custom-scheme deep link — .DeepLinkActivity handles demoapp://open; any app or web page can invoke it with attacker-controlled parameters
+           fix: Validate/sanitise all deep-link parameters; prefer verified https app links.
+[MEDIUM  ] (manifest) Backup allowed — android:allowBackup=true exposes app data via adb backup
+           fix: Set allowBackup=false or define backup rules.
+[MEDIUM  ] (manifest) Very old minSdk — minSdkVersion=21 lacks runtime permissions/modern TLS
+           fix: Raise minSdk to 23+ if possible.
+[MEDIUM  ] (network) User-installed CAs trusted — trust-anchors includes certificates src="user" outside debug-overrides
+           fix: Trust only system CAs in release; keep user CAs inside debug-overrides.
+[MEDIUM  ] (permission) Dangerous permission: CAMERA — Camera
+           fix: Request only if essential; justify in store listing.
+[MEDIUM  ] (webview) WebView JS interface — WebView JS interface in classes.dex
+           fix: Disable JavaScript unless required, never expose addJavascriptInterface to untrusted content, and validate loaded URLs.
+[LOW     ] (deep-link) Browsable deep link without autoVerify — .DeepLinkActivity handles https://demo.example.com/open; other apps can claim the same link
+           fix: Add autoVerify and publish assetlinks.json, or validate link input strictly.
+[LOW     ] (manifest) Outdated targetSdk — targetSdkVersion=30 misses recent platform protections
+           fix: Target a recent API level.
+[LOW     ] (network) Debug overrides in network config — debug-overrides present (honoured only on debuggable builds)
+           fix: Confirm release builds are not debuggable so overrides stay inert.
+[INFO    ] (network) No certificate pinning — Network config has no pin-set
+           fix: Consider pinning for first-party API domains, with a backup pin and expiry.
+Remediation by category:
+  component: Set android:exported=false unless other apps must call the component; otherwise guard it with a signature-level permission.
+  crypto: Use AES-GCM with a Keystore-backed key and a fresh random IV per message; drop ECB/DES/MD5/SHA-1 and fixed key/IV material.
+  deep-link: Prefer verified https app links (autoVerify + assetlinks.json); treat every deep-link parameter as untrusted input.
+  manifest: Harden the application element: no debuggable/testOnly in release, backups off or rule-scoped, cleartext off.
+  network: Ship a network security config that forbids cleartext, trusts only system CAs in release, and pins certificates where feasible.
+  permission: Drop permissions the app does not strictly need; request the rest at runtime with a clear rationale.
+  secret: Remove and rotate the secret; fetch credentials from a server or use the Android Keystore, never ship them in the APK.
+  webview: Disable JavaScript unless required, never expose addJavascriptInterface to untrusted content, and validate loaded URLs.
